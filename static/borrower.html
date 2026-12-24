@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Trust Me Bro - Borrower</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body data-status-endpoint="/spellbook/triggers/TrustMeBroStatus/get"
+      data-create-endpoint="/spellbook/triggers/TrustMeBroCreate/post"
+      data-repay-endpoint="/spellbook/triggers/TrustMeBroRepayManual/post">
+  <header>
+    <h1>Trust Me Bro Protocol &mdash; Borrower</h1>
+    <p class="tagline">
+      This page is for the person running this instance: the borrower. It can
+      create loans and trigger payouts. Keep it to yourself. The shareable,
+      read-only view is <a href="/html/TrustMeBroApp">TrustMeBroApp</a>.
+    </p>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>Create a loan</h2>
+      <p class="hint">
+        Describe the loan, then fund the address this page gives you. Once your
+        deposit confirms, the announcement is published automatically. All
+        amounts are in Bitcoin; there is no fiat and no escrow.
+      </p>
+
+      <!-- Step 1: terms -->
+      <div id="step-terms">
+        <form id="create-form" autocomplete="off">
+          <label for="interest">Interest (percent) &mdash; 10 means repay 1.10&times;</label>
+          <input id="interest" type="number" min="0" step="0.01" value="10" required>
+
+          <label for="description">Description (optional)</label>
+          <textarea id="description" rows="3"
+                    placeholder="What this loan is for, repayment expectations, anything a lender should know."></textarea>
+
+          <label for="deadline-kind">Deadline (optional)</label>
+          <select id="deadline-kind">
+            <option value="none">No deadline</option>
+            <option value="utc">By date/time (UTC)</option>
+            <option value="block">By block height</option>
+          </select>
+
+          <div id="deadline-utc-wrap" hidden>
+            <label for="deadline-utc">Deadline (UTC)</label>
+            <input id="deadline-utc" type="datetime-local" step="1">
+          </div>
+
+          <div id="deadline-block-wrap" hidden>
+            <label for="deadline-block">Deadline block height</label>
+            <input id="deadline-block" type="number" min="1" step="1">
+          </div>
+
+          <button type="submit" id="create-btn">1. Create loan &amp; pin terms</button>
+        </form>
+      </div>
+
+      <!-- Step 2: fund (auto-wait) -->
+      <div id="step-fund" hidden>
+        <p class="hint">
+          Send at least <strong id="fund-min">10,000</strong> sats to this loan
+          address, then wait for one confirmation. This page checks
+          automatically and publishes the announcement once the deposit is
+          confirmed.
+        </p>
+        <code class="address" id="fund-address"></code>
+        <img id="fund-qr" class="qr" alt="QR code for the loan address" hidden>
+        <p class="hint" id="fund-status">Waiting for funding&hellip;</p>
+        <p class="meta">
+          Note: your funding deposit is counted toward the loan principal, the
+          same as any lender&rsquo;s contribution. The app cannot tell funders
+          apart on chain.
+        </p>
+        <button type="button" id="check-funding-btn">I&rsquo;ve funded it &mdash; check now</button>
+      </div>
+
+      <!-- Step 3: done -->
+      <div id="step-done" hidden>
+        <h3>Loan announced</h3>
+        <div id="done-details"></div>
+      </div>
+
+      <div id="create-result" class="card" hidden></div>
+    </section>
+
+    <section class="card">
+      <h2>My loans on this instance</h2>
+      <button type="button" id="refresh-loans">Refresh</button>
+      <div id="loan-list"></div>
+    </section>
+  </main>
+
+  <script src="borrower.js"></script>
+</body>
+</html>

@@ -1,0 +1,711 @@
+# -*- coding: utf-8 -*-
+"""Shared helpers for the Trust Me Bro Protocol app.
+
+A loan is a BTC-denominated promise, recorded on chain:
+
+    TMB1|<bps>|<cid>
+
+published in an OP_RETURN output of the first transaction that spends from
+the loan address. ``bps`` is the interest in basis points (10000 = 100%),
+``cid`` is an IPFS content identifier for the human-readable terms.
+
+The blockchain is the loan register. This module contains no enforcement
+logic: it reads the chain, measures honour, and reports it.
+"""
+import json
+import os
+import re
+import time
+
+from helpers.configurationhelpers import get_app_data_dir
+from helpers.loghelpers import LOG
+
+APP_DIR = os.path.join(get_app_data_dir(), 'TrustMeBro')
+LOANS_DIR = os.path.join(APP_DIR, 'loans')
+DOCUMENTS_DIR = os.path.join(APP_DIR, 'documents')
+
+# OP_RETURN prefix and encoding constants
+PREFIX = 'TMB1|'
+OP_RETURN_PATTERN = re.compile(r'^TMB1\|(\d{5})\|([A-Za-z0-9]+)$')
+MAX_BPS = 99999
+
+# Minimum confirmations before a funding tx or repayment is counted
+MIN_CONFIRMATIONS = 1
+
+# How long a fetched IPFS document remains usable before we refetch
+DOCUMENT_TTL = 60 * 60 * 24
+
+# Wallet coordinates for loan addresses. A loan address lives at the loan's
+# BIP44 index; its repayment address lives REPAYMENT_INDEX_OFFSET above that.
+WALLET_TYPE = 'BIP44'
+BIP44_ACCOUNT = 0
+REPAYMENT_INDEX_OFFSET = 500000
+
+
+ENV_FILE = '/home/wouter/spellbook_data/.env'
+
+
+def load_env(path=ENV_FILE):
+    """Load the operator's .env file into the process environment, once.
+
+    The spellbook server does not load ``spellbook_data/.env`` at startup, so
+    settings the wallet and block explorer read from ``os.environ`` (the
+    wallet password, the legacy-decrypt opt-in, explorer endpoints) are absent
+    unless something loads them. This app loads them itself so it behaves the
+    same whether started by the server or by a test harness.
+
+    Existing environment variables are never overwritten: an explicit export in
+    the shell always wins over the file. A missing or unreadable file is not an
+    error, it simply leaves the environment unchanged.
+
+    :param path: path to the dotenv file
+    :return: True if the file was read, False otherwise
+    """
+    if not os.path.isfile(path):
+        return False
+
+    try:
+        with open(path, encoding='utf-8') as handle:
+            lines = handle.readlines()
+    except OSError as ex:
+        LOG.error(f'Unable to read env file {path}: {ex}')
+        return False
+
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith('#') or '=' not in line:
+            continue
+        key, _, value = line.partition('=')
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1]
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+    return True
+
+
+def _desired_testnet():
+    """Return the network the wallet is configured for (True = testnet).
+
+    The explorer configuration (``json/private/explorers.json``) carries its
+    own ``testnet`` flag, which can disagree with the wallet's ``use_testnet``
+    setting. The app follows the wallet, so it reads the same chain its
+    addresses live on.
+    """
+    from helpers.configurationhelpers import get_use_testnet
+
+    return get_use_testnet() is True
+
+
+def _query(method, *args):
+    """Call an explorer method across the configured explorers, with fallback.
+
+    Only explorers matching the wallet's ``use_testnet`` setting are used, so
+    the app reads the same chain its addresses live on. Each explorer's own
+    ``url`` (e.g. a testnet4 Esplora endpoint) is honoured by the data layer.
+    """
+    from data import data
+
+    testnet = _desired_testnet()
+    last_error = None
+    for explorer_id in data.get_explorers() or []:
+        config = data.get_explorer_config(explorer_id) or {}
+        if config.get('testnet', False) != testnet:
+            continue
+        try:
+            api = data.get_explorer_api(explorer_id)
+        except NotImplementedError:
+            continue
+        if api is None:
+            continue
+        result = getattr(api, method)(*args)
+        if isinstance(result, dict) and 'error' not in result:
+            return result
+        if isinstance(result, dict):
+            last_error = f'{explorer_id}: {result.get("error")}'
+    return {'error': last_error or 'Failed to retrieve data from all explorers'}
+
+
+def transactions(address):
+    """Get an address's confirmed transactions, on the wallet's network."""
+    from validators.validators import valid_address
+
+    if not valid_address(address):
+        return {'success': 0, 'error': 'Invalid address'}
+    response = _query('get_transactions', address)
+    if 'transactions' in response:
+        response['transactions'] = sorted(response['transactions'], key=lambda k: (k['block_height'], k['txid']))
+    return response
+
+
+def utxos(address, confirmations):
+    """Get an address's UTXOs with at least ``confirmations``, on the wallet's network."""
+    return _query('get_utxos', address, confirmations)
+
+
+def latest_block():
+    """Get the latest block, on the wallet's network."""
+    return _query('get_latest_block')
+
+
+def ensure_dirs():
+    """Create the app's data directories if they do not exist."""
+    for path in (APP_DIR, LOANS_DIR, DOCUMENTS_DIR):
+        if not os.path.isdir(path):
+            os.makedirs(path, exist_ok=True)
+
+
+def normalise_cid(cid):
+    """Return the bare CID for an IPFS identifier, or None if invalid.
+
+    ``helpers.ipfshelpers.add_json`` returns a path-form CID
+    (``/ipfs/Qm...``), but the on-chain payload only permits alphanumerics.
+    This strips an optional ``/ipfs/`` prefix and validates the remainder, so
+    every caller agrees on what a usable CID is.
+
+    :param cid: a bare CID or an ``/ipfs/``-prefixed path
+    :return: the bare CID string, or None if it is not a valid CID
+    """
+    if not isinstance(cid, str):
+        return None
+
+    bare = cid.strip()
+    if bare.startswith('/ipfs/'):
+        bare = bare[len('/ipfs/'):]
+
+    if not bare or not re.match(r'^[A-Za-z0-9]+$', bare):
+        return None
+
+    return bare
+
+
+def build_document(terms):
+    """Assemble an IPFS terms document from form terms.
+
+    The interest rate is supplied once (``interest_percent``) and the on-chain
+    basis points are derived from it by the caller, so the document and the
+    chain cannot disagree by construction. Optional fields are included only
+    when present and non-empty.
+
+    :param terms: dict with 'interest_percent' and optional 'description',
+                  'deadline_utc', 'deadline_block'
+    :return: a JSON-encodable dict, or None if the required rate is missing
+    """
+    if not isinstance(terms, dict):
+        return None
+
+    percent = terms.get('interest_percent')
+    if not isinstance(percent, (int, float)) or percent < 0:
+        return None
+
+    document = {'interest_percent': float(percent)}
+
+    description = terms.get('description')
+    if isinstance(description, str) and description.strip():
+        document['description'] = description.strip()
+
+    deadline_utc = terms.get('deadline_utc')
+    if isinstance(deadline_utc, str) and deadline_utc.strip():
+        document['deadline_utc'] = deadline_utc.strip()
+
+    deadline_block = terms.get('deadline_block')
+    if isinstance(deadline_block, int) and deadline_block > 0:
+        document['deadline_block'] = deadline_block
+
+    return document
+
+
+def parse_deadline_utc(value):
+    """Parse a UTC deadline string into a POSIX timestamp, or None.
+
+    Accepts the forms a web form or a document may realistically carry:
+
+        '2027-01-01T00:00:00Z'   (RFC-3339, with seconds and Z)
+        '2027-01-01T00:00Z'      (optionally without seconds)
+        '2027-01-01T00:00'       (datetime-local, no seconds, no zone)
+
+    Zone-less forms are interpreted as UTC, which is what the field name
+    (``deadline_utc``) promises.
+
+    :param value: the deadline string
+    :return: a unix timestamp (int) or None if unparseable
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+
+    from datetime import datetime, timezone
+
+    text = value.strip()
+    if text.endswith('Z'):
+        text = text[:-1] + '+00:00'
+
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+
+    return int(parsed.timestamp())
+
+
+def encode_op_return(bps, cid):
+    """Build the OP_RETURN payload for a loan announcement.
+
+    :param bps: interest in basis points, 0 <= bps <= MAX_BPS
+    :param cid: IPFS content identifier string (bare or /ipfs/ prefixed)
+    :return: the ASCII payload, or None if the inputs are invalid
+    """
+    if not isinstance(bps, int) or bps < 0 or bps > MAX_BPS:
+        LOG.error(f'Invalid interest basis points: {bps}')
+        return None
+
+    cid = normalise_cid(cid)
+    if cid is None:
+        LOG.error('Invalid IPFS cid for OP_RETURN')
+        return None
+
+    payload = f'{PREFIX}{bps:05d}|{cid}'
+    if len(payload) > 80:
+        LOG.error(f'OP_RETURN payload exceeds 80 bytes ({len(payload)}): {payload}')
+        return None
+
+    return payload
+
+
+def decode_op_return(payload):
+    """Parse a loan announcement payload.
+
+    :param payload: the OP_RETURN string as decoded from the script
+    :return: dict with 'bps' (int) and 'cid' (str), or None if not ours
+    """
+    if not isinstance(payload, str):
+        return None
+
+    match = OP_RETURN_PATTERN.match(payload)
+    if match is None:
+        return None
+
+    return {'bps': int(match.group(1)), 'cid': match.group(2)}
+
+
+def find_announcement(account, transactions):
+    """Locate the loan announcement on an address's chain history.
+
+    The first transaction (by block height, then txid, as returned by
+    ``data.transactions``) that spends from the address and carries an
+    OP_RETURN matching our pattern is canonical. Later ones are ignored,
+    which is what makes a loan address immutable once announced.
+
+    :param account: the loan address to verify the announcement comes from
+    :param transactions: the address's transactions, oldest first
+    :return: dict with 'txid', 'block_height', 'bps', 'cid' or None
+    """
+    for tx in transactions:
+        spends_from_account = any(
+            tx_input.get('address') == account for tx_input in tx.get('inputs', [])
+        )
+        if not spends_from_account:
+            continue
+
+        for output in tx.get('outputs', []):
+            terms = decode_op_return(output.get('op_return'))
+            if terms is not None:
+                return {
+                    'txid': tx.get('txid'),
+                    'block_height': tx.get('block_height'),
+                    'bps': terms['bps'],
+                    'cid': terms['cid'],
+                }
+
+    return None
+
+
+def funding_transactions(account, transactions, announcement_txid=None):
+    """Return transactions that funded a loan, per the funding window rule.
+
+    A transaction counts as funding when it sends value to the account, has
+    confirmed, and arrives after the announcement. The borrower seeds the
+    address with their own funds so the announcement has a UTXO to spend;
+    that seed (and the announcement's change) is not a loan, so anything at
+    or before the announcement's block is excluded.
+
+    :param account: the loan address
+    :param transactions: the address's transactions, oldest first
+    :param announcement_txid: txid of the announcement tx, excluded from funding
+    :return: list of dicts with txid, block_height and value
+    """
+    announcement_height = None
+    if announcement_txid is not None:
+        for tx in transactions:
+            if tx.get('txid') == announcement_txid:
+                announcement_height = tx.get('block_height')
+                break
+
+    funders = []
+    for tx in transactions:
+        if announcement_txid is not None and tx.get('txid') == announcement_txid:
+            continue
+        if (tx.get('confirmations') or 0) < MIN_CONFIRMATIONS:
+            continue
+        if announcement_height is not None and (tx.get('block_height') or 0) <= announcement_height:
+            continue
+        receives = any(
+            output.get('address') == account for output in tx.get('outputs', [])
+        )
+        if not receives:
+            continue
+
+        value = 0
+        for output in tx.get('outputs', []):
+            if output.get('address') == account:
+                value += int(output.get('value') or 0)
+        if value <= 0:
+            continue
+
+        funders.append({
+            'txid': tx.get('txid'),
+            'block_height': tx.get('block_height'),
+            'value': value,
+            'address': tx.get('prime_input_address'),
+        })
+
+    return funders
+
+
+def principal_sats(funders):
+    """Total principal in satoshis from a list of funding transactions."""
+    return sum(funder['value'] for funder in funders)
+
+
+def promised_sats(principal, bps):
+    """Amount that must be repaid for a loan, in satoshis, integer maths."""
+    return principal * (10000 + bps) // 10000
+
+
+def repayment_address_for(account):
+    """Deterministic repayment address for a loan address.
+
+    The mapping is stored on disk under the app's data directory so a given
+    loan always resolves to the same repayment address. This mapping is the
+    app's memory, not the chain's: another instance cannot repay a loan it
+    does not host, which is correct for a self-hosted borrower tool.
+    """
+    ensure_dirs()
+    filename = os.path.join(APP_DIR, 'repayment_addresses.json')
+    mapping = {}
+    if os.path.isfile(filename):
+        try:
+            with open(filename, encoding='utf-8') as handle:
+                mapping = json.load(handle)
+        except (ValueError, OSError) as ex:
+            LOG.error(f'Unable to read repayment address map: {ex}')
+            mapping = {}
+
+    if account in mapping:
+        return mapping[account]
+
+    return None
+
+
+def save_repayment_address(account, address):
+    """Persist the repayment address assigned to a loan address."""
+    ensure_dirs()
+    filename = os.path.join(APP_DIR, 'repayment_addresses.json')
+    mapping = {}
+    if os.path.isfile(filename):
+        try:
+            with open(filename, encoding='utf-8') as handle:
+                mapping = json.load(handle)
+        except (ValueError, OSError):
+            mapping = {}
+
+    mapping[account] = address
+    with open(filename, 'w', encoding='utf-8') as handle:
+        json.dump(mapping, handle, indent=2, sort_keys=True)
+
+
+def make_qr_data_uri(text, box_size=6):
+    """Render text as a QR code PNG and return it as a data URI.
+
+    The borrower page is a single inlined HTML document served by a trigger
+    that cannot also serve binary images, so QR codes travel inside the JSON
+    responses as ``data:image/png;base64,...`` URIs the page drops straight
+    into an ``<img>``. Rendering happens server-side so the page keeps its
+    no-dependency, no-build character.
+
+    :param text: the text to encode (an address, typically)
+    :param box_size: pixels per QR module; 6 keeps an address QR small and crisp
+    :return: a data URI string, or None if generation failed
+    """
+    if not isinstance(text, str) or not text:
+        return None
+
+    from helpers.qrhelpers import generate_qr
+    try:
+        image_bytes = generate_qr(text, box_size=box_size)
+    except Exception as ex:  # noqa: BLE001 - QR generation can fail many ways
+        LOG.error(f'Unable to generate QR code for {text}: {ex}')
+        return None
+
+    import base64
+    return 'data:image/png;base64,' + base64.b64encode(image_bytes).decode('ascii')
+
+
+def loan_record_path(account):
+    """Path of the loan record file for an account."""
+    return os.path.join(LOANS_DIR, f'{account}.json')
+
+
+def load_loan_record(account):
+    """Load a loan record, or None if this instance does not host the loan."""
+    filename = loan_record_path(account)
+    if not os.path.isfile(filename):
+        return None
+
+    try:
+        with open(filename, encoding='utf-8') as handle:
+            return json.load(handle)
+    except (ValueError, OSError) as ex:
+        LOG.error(f'Unable to read loan record for {account}: {ex}')
+        return None
+
+
+def save_loan_record(record):
+    """Persist a loan record keyed by its address."""
+    ensure_dirs()
+    filename = loan_record_path(record['address'])
+    with open(filename, 'w', encoding='utf-8') as handle:
+        json.dump(record, handle, indent=2, sort_keys=True)
+
+
+def cache_document(cid, document):
+    """Store a fetched IPFS document on disk so terms survive unpinning."""
+    ensure_dirs()
+    filename = os.path.join(DOCUMENTS_DIR, f'{cid}.json')
+    payload = {'fetched_at': int(time.time()), 'document': document}
+    with open(filename, 'w', encoding='utf-8') as handle:
+        json.dump(payload, handle, indent=2, sort_keys=True)
+
+
+def cached_document(cid):
+    """Return the cached IPFS document and its age, or (None, None)."""
+    filename = os.path.join(DOCUMENTS_DIR, f'{cid}.json')
+    if not os.path.isfile(filename):
+        return None, None
+
+    try:
+        with open(filename, encoding='utf-8') as handle:
+            payload = json.load(handle)
+    except (ValueError, OSError):
+        return None, None
+
+    age = int(time.time()) - int(payload.get('fetched_at', 0))
+    return payload.get('document'), age
+
+
+def parse_deadline(document):
+    """Extract the optional deadline from a loan document.
+
+    Supported forms are ``deadline_utc`` (ISO-8601) and ``deadline_block``
+    (integer block height). Returns a dict describing whichever is present.
+    """
+    if not isinstance(document, dict):
+        return None
+
+    deadline = {}
+    if isinstance(document.get('deadline_utc'), str):
+        deadline['utc'] = document['deadline_utc']
+    if isinstance(document.get('deadline_block'), int):
+        deadline['block'] = document['deadline_block']
+
+    return deadline or None
+
+
+def document_rate_matches(document, bps):
+    """Check that an IPFS document's stated interest agrees with the chain."""
+    if not isinstance(document, dict):
+        return None
+
+    percent = document.get('interest_percent')
+    if percent is None:
+        return None
+
+    try:
+        doc_bps = round(float(percent) * 100)
+    except (TypeError, ValueError):
+        return False
+
+    return abs(doc_bps - bps) <= 1
+
+
+def payout_pending(repayment_address, transactions):
+    """True if an unconfirmed payout from the repayment address exists.
+
+    :param repayment_address: the loan's repayment address R
+    :param transactions: the transactions of R
+    :return: True when a payout is in flight
+    """
+    for tx in transactions:
+        if (tx.get('confirmations') or 0) >= MIN_CONFIRMATIONS:
+            continue
+        sends_from_r = any(
+            tx_input.get('address') == repayment_address
+            for tx_input in tx.get('inputs', [])
+        )
+        if sends_from_r:
+            return True
+
+    return False
+
+
+def paid_to_lenders(repayment_address, transactions):
+    """Sum the amounts each lender has already received from R's payouts.
+
+    Only transactions that spend from R are payouts; outputs back to R (change)
+    and non-address outputs (OP_RETURN) are ignored.
+
+    :param repayment_address: the loan's repayment address R
+    :param transactions: the transactions of R
+    :return: dict mapping lender address -> satoshis already paid
+    """
+    paid = {}
+    for tx in transactions:
+        spends_from_r = any(
+            tx_input.get('address') == repayment_address
+            for tx_input in tx.get('inputs', [])
+        )
+        if not spends_from_r:
+            continue
+        for output in tx.get('outputs', []):
+            address = output.get('address')
+            value = int(output.get('value') or 0)
+            if address and address != repayment_address and value > 0:
+                paid[address] = paid.get(address, 0) + value
+    return paid
+
+
+def outstanding_by_lender(funders, bps, paid):
+    """Compute each lender's remaining amount owed (promised minus paid).
+
+    :param funders: list of funding transactions (with 'address' and 'value')
+    :param bps: the loan's interest in basis points
+    :param paid: dict mapping lender address -> satoshis already paid
+    :return: dict mapping lender address -> satoshis still owed (only positive)
+    """
+    contributions = {}
+    for funder in funders:
+        address = funder.get('address')
+        if address:
+            contributions[address] = contributions.get(address, 0) + funder['value']
+
+    outstanding = {}
+    for address, contribution in contributions.items():
+        promised = promised_sats(principal=contribution, bps=bps)
+        remaining = promised - paid.get(address, 0)
+        if remaining > 0:
+            outstanding[address] = remaining
+    return outstanding
+
+
+def run_payout(loan_address, transactions_fn, utxos_fn, get_action_fn, action_types):
+    """Distribute whatever has arrived at R back to the loan's funders.
+
+    Shared by the automatic repayment trigger and the manual repay endpoint.
+    Each lender is owed their contribution plus interest; the payout pays down
+    those outstanding amounts, so a lender who was already repaid is not paid
+    again, and any excess beyond what is still owed stays at R. The borrower's
+    own seed (which only exists to carry the announcement) is not a lender.
+
+    :param loan_address: the loan address A
+    :param transactions_fn: callable(address) -> {'transactions': [...]}
+    :param utxos_fn: callable(address, confirmations) -> {'utxos': [...]}
+    :param get_action_fn: the framework's get_action function
+    :param action_types: tuple of (ActionType, TransactionType)
+    :return: dict with 'status' and either 'txid' or 'reason'
+    """
+    action_type, transaction_type = action_types
+
+    repayment_address = repayment_address_for(loan_address)
+    if not repayment_address:
+        return {'status': 'error', 'reason': 'no repayment address for this loan'}
+
+    repayment_response = transactions_fn(repayment_address)
+    if not isinstance(repayment_response, dict) or 'transactions' not in repayment_response:
+        return {'status': 'deferred', 'reason': 'unable to read the repayment address'}
+    repayment_transactions = repayment_response['transactions']
+
+    if payout_pending(repayment_address, repayment_transactions):
+        return {'status': 'deferred', 'reason': 'unconfirmed payout in flight'}
+
+    available_response = utxos_fn(repayment_address, MIN_CONFIRMATIONS)
+    spendable = available_response.get('utxos') if isinstance(available_response, dict) else None
+    if not spendable:
+        return {'status': 'deferred', 'reason': 'no confirmed funds at the repayment address'}
+
+    loan_response = transactions_fn(loan_address)
+    loan_transactions = loan_response.get('transactions', []) if isinstance(loan_response, dict) else []
+    announcement = find_announcement(account=loan_address, transactions=loan_transactions)
+    if announcement is None:
+        return {'status': 'error', 'reason': 'no loan announcement found for this address'}
+
+    funders = funding_transactions(
+        account=loan_address,
+        transactions=loan_transactions,
+        announcement_txid=announcement['txid'],
+    )
+    if not funders:
+        return {'status': 'deferred', 'reason': 'no lenders to pay'}
+
+    paid = paid_to_lenders(repayment_address, repayment_transactions)
+    outstanding = outstanding_by_lender(funders, announcement['bps'], paid)
+    total_outstanding = sum(outstanding.values())
+    if total_outstanding == 0:
+        return {'status': 'settled', 'reason': 'all lenders are fully repaid'}
+
+    available = sum(int(utxo.get('value') or 0) for utxo in spendable)
+    amount = 0 if available <= total_outstanding else total_outstanding
+
+    record = load_loan_record(loan_address)
+    if record is None or not isinstance(record.get('bip44_index'), int):
+        return {'status': 'error', 'reason': 'no wallet index for this loan address'}
+
+    action = get_action_fn(
+        action_id='TrustMeBroRepay_%s' % loan_address[-8:],
+        action_type=action_type,
+    )
+    action.transaction_type = transaction_type
+    action.sending_address = repayment_address
+    action.wallet_type = WALLET_TYPE
+    action.bip44_account = BIP44_ACCOUNT
+    action.bip44_index = record['bip44_index'] + REPAYMENT_INDEX_OFFSET
+    action.amount = amount
+    action.distribution = outstanding
+    action.utxo_confirmations = MIN_CONFIRMATIONS
+
+    success = action.run()
+    if not success or not action.txid:
+        return {'status': 'error', 'reason': 'distribution transaction failed'}
+
+    return {'status': 'paid', 'txid': action.txid, 'loan_address': loan_address}
+
+
+def hosted_loans():
+    """List every loan record stored on this instance, newest first."""
+    if not os.path.isdir(LOANS_DIR):
+        return []
+
+    records = []
+    for name in os.listdir(LOANS_DIR):
+        if not name.endswith('.json'):
+            continue
+        record = load_loan_record(name[:-5])
+        if record is not None:
+            records.append(record)
+
+    records.sort(key=lambda record: record.get('created_at', 0), reverse=True)
+    return records
+

@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Trust Me Bro Protocol</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>Trust Me Bro Protocol</h1>
+    <p class="tagline">
+      A loan is a promise. This app cannot enforce a promise. It records one,
+      and measures whether it was kept. Lending here is exactly as risky as
+      trusting the stranger behind the address &mdash; that is the whole point.
+      All amounts are in Bitcoin. No national currencies. No escrow.
+    </p>
+  </header>
+
+  <main>
+    <section class="lookup">
+      <form id="lookup-form" autocomplete="off">
+        <label for="address-input">Loan address</label>
+        <input id="address-input" type="text" name="address"
+               placeholder="bc1..." spellcheck="false" required>
+        <button type="submit">Inspect loan</button>
+      </form>
+      <p class="hint">
+        Paste any address. You can inspect any loan, on any instance, even one
+        you do not host &mdash; this page is read-only.
+      </p>
+    </section>
+
+    <section id="result" hidden></section>
+
+    <section id="error" class="error-box" hidden></section>
+  </main>
+
+  <footer>
+    <p>
+      Self-hosted by the borrower. The blockchain is the register; IPFS holds
+      the prose. 
+    </p>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

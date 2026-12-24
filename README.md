@@ -1,0 +1,156 @@
+# Trust Me Bro Protocol
+
+A Bitcoin loan register. Not a lending protocol. Not escrow.
+
+A loan here is a **promise**, recorded on chain and measured over time. The app
+cannot make anyone repay. It records what was promised, what was lent, what was
+repaid, and when — and it is honest that this is the whole of what it does.
+
+Lending through it is exactly as risky as trusting the stranger behind an
+address. The value it offers is a **public, chain-verifiable record of whether
+that trust was honoured**. Everything else is up to the people involved.
+
+All amounts are in Bitcoin. There is no fiat conversion anywhere in this app.
+
+
+## How a loan works
+
+1. **Announce.** The borrower runs this app, generates a fresh loan address `A`,
+sends it a small amount, and the app spends that back to `A` in a transaction
+carrying an OP_RETURN. Because the announcement is spent *from* `A`, it proves
+the borrower controls `A`'s key at announcement time.
+
+2. **Lend.** Anyone sends BTC to `A`. The total received is the principal.
+
+3. **Repay.** The borrower sends BTC (full, partial, any time) to the loan's
+**repayment address** `R`, shown on the loan's page. The app automatically
+distributes whatever arrives at `R` back to the lenders, paying down what each
+is still owed (their contribution plus interest, minus anything already paid).
+A lender who has already been repaid in full is not paid again, and any excess
+beyond what is still owed stays at `R`.
+
+4. **Observe.** Anyone can paste `A` into any instance of the app and see the
+terms, the funding, the repayment progress and timeline. Read-only.
+
+
+## The on-chain announcement
+
+The OP_RETURN payload is ASCII:
+
+```
+TMB1|<bps>|<cid>
+```
+
+- `TMB1|` — a 5-byte prefix identifying a Trust Me Bro loan
+- `<bps>` — interest in **basis points**, zero-padded to 5 digits (`01000` = 10%)
+- `<cid>` — an IPFS content identifier for the human-readable terms
+
+The economic term (the multiple) lives **on chain, immutably**. The prose
+(description, optional deadline, contact details) lives in IPFS. A loan whose
+IPFS document is lost is degraded, not broken: the chain still says what is
+owed.
+
+Only the **first** transaction on `A`'s history that carries this prefix counts.
+Later announcements at the same address are ignored. Use a fresh address for
+each loan; the app derives one and refuses to reuse it.
+
+
+## The IPFS document
+
+The document at `<cid>` is JSON. Known fields:
+
+| Field | Meaning |
+|---|---|
+| `interest_percent` | human-readable rate; **must agree** with the on-chain bps or the document is suppressed |
+| `description` | free text |
+| `deadline_utc` | optional ISO-8601 deadline, shown prominently if missed |
+| `deadline_block` | optional block-height deadline, alternative to `deadline_utc` |
+
+If the document's stated rate disagrees with the chain, the app refuses to show
+it (and says so). Mismatched terms are not a typo; they are an attempt to say
+one thing on chain and another in prose.
+
+
+## What this app is not
+
+- **Not escrow.** There is no multisig, no collateral, no enforcement. The
+  borrower holds the funds and the reputation.
+- **Not a marketplace.** There is no central index and no discovery. The
+  borrower advertises the loan address themselves; lenders arrive off-chain.
+- **Not multi-tenant.** One hot wallet per instance. The person running the app
+  is the borrower.
+- **Not a fiat product.** No price oracles, no national currencies, ever.
+
+
+## Known limitations (read these)
+
+- **Unsecured credit risk is the product.** Lenders can lose everything. The
+  app measures honour; it does not substitute for judgement.
+- **Self-funding inflates reputation, not safety.** A borrower can lend to
+  themselves to make a loan look well-funded. This raises the reputational cost
+  of defaulting (they'd be burning their own money too) but does not make a
+  default less likely. The app cannot cleanly distinguish funders on chain.
+- **IPFS pinning is the borrower's job.** The document is fetched from the
+  local IPFS node (in the Docker setup, a node is always running). The app
+  caches what it has fetched, but a lender arriving after the borrower's node
+  stops serving the document will see chain facts only. The terms are still
+  enforced — the rate is on chain — but the prose is gone.
+- **Repayment detects what reaches `R`.** If the borrower repays by any path
+  other than the shown repayment address, the app will not see it, and lenders
+  will not be paid by the automatic distribution. Using `R` is the only path
+  the app understands.
+- **A loan whose instance is down still has its chain record.** Anyone can
+  inspect the loan from another instance in read-only mode. Only the borrower's
+  own instance can offer the repayment path (it knows `R`).
+- **Blockhash/manual verification only.** This app reads through the configured
+  block explorer. It trusts that explorer to report the chain correctly.
+
+
+## Components
+
+| File | Role |
+|---|---|
+| `setup_trustmebro.py` | idempotent creation of all HTTP triggers |
+| `TrustMeBroApp.py` | read-only inspector page at `/html/TrustMeBroApp` |
+| `TrustMeBroBorrower.py` | borrower page at `/html/TrustMeBroBorrower` (create + payout) |
+| `TrustMeBroStatus.py` | JSON status (`?address=`) or hosted loan list (`?list=1`) |
+| `TrustMeBroCreate.py` | POST: two-step loan creation (prepare, then announce) |
+| `TrustMeBroRepay.py` | Send2Many payout, fired automatically by the repayment `Received` trigger |
+| `TrustMeBroRepayManual.py` | POST: trigger a payout on demand for a hosted loan |
+| `TrustMeBroCommon.py` | shared encoding, chain analysis, payout, persistence |
+| `static/` | `index.html`, `app.js`, `borrower.html`, `borrower.js`, `style.css` |
+| `test_trustmebro.py` | tests for encoding, discovery, funding, maths, deadlines, pages, imports |
+
+### Two pages, two roles
+
+- **`/html/TrustMeBroApp`** is the inspector. Read-only. Safe to share, safe to
+  paste a stranger's address into. It shows terms, funding, repayment progress.
+- **`/html/TrustMeBroBorrower`** is the borrower's own page. It creates loans
+  and triggers payouts. Keep it to yourself.
+
+The two are deliberately separate so a shared loan link can never expose the
+write path.
+
+
+## Running it
+
+```
+python apps/TrustMeBro/setup_trustmebro.py
+```
+
+Then open `/html/TrustMeBroApp`. To create a loan:
+
+1. `POST` to the create endpoint with `{"action": "prepare"}` — returns a
+   fresh `loan_address` and `bip44_index`.
+2. Send a small amount (ten thousand sats is plenty) to `loan_address`, wait
+   for one confirmation.
+3. `POST` `{"action": "announce", "bip44_index": ..., "interest_percent": 10.0, "cid": "..."}` —
+   builds and broadcasts the announcement, creates the repayment trigger, and
+   returns the `repayment_address` to display.
+
+
+## The honest pitch
+
+If a borrower keeps their promise, this app builds them a public credit record
+in the only currency that matters here: verifiable Bitcoin. If they do not, the
+record says so, permanently. That is the whole feature.
