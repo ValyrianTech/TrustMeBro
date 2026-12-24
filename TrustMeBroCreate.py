@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Create a Trust Me Bro loan announcement.
 
 Two-step by design (simpler, and the key-control proof is real):
@@ -62,7 +61,7 @@ class TrustMeBroCreate(SpellbookScript):
 
     def run(self, *args, **kwargs):
         """Create a loan announcement."""
-        LOG.info('Running Spellbook Script: %s' % os.path.splitext(os.path.basename(__file__))[0])
+        LOG.info(f'Running Spellbook Script: {os.path.splitext(os.path.basename(__file__))[0]}')
         common.load_env()
 
         if not isinstance(self.json, dict):
@@ -94,9 +93,8 @@ class TrustMeBroCreate(SpellbookScript):
         if document is None:
             return self.exit_with_error('interest_percent must be a non-negative number')
 
-        if document.get('deadline_utc') is not None:
-            if common.parse_deadline_utc(document['deadline_utc']) is None:
-                return self.exit_with_error('deadline_utc is not a valid date/time')
+        if document.get('deadline_utc') is not None and common.parse_deadline_utc(document['deadline_utc']) is None:
+            return self.exit_with_error('deadline_utc is not a valid date/time')
 
         from helpers.ipfshelpers import add_json
         try:
@@ -189,7 +187,7 @@ class TrustMeBroCreate(SpellbookScript):
             'bps': bps,
             'cid': cid,
             'repayment_address': repayment_address,
-            'repayment_trigger_id': 'TrustMeBroRepay_%s' % index,
+            'repayment_trigger_id': f'TrustMeBroRepay_{index}',
             'created_at': int(time.time()),
         }
         common.save_loan_record(record)
@@ -207,7 +205,7 @@ class TrustMeBroCreate(SpellbookScript):
 
     def _arm_repayment(self, loan_address, repayment_address, index):
         """Create the Received trigger that pays lenders when repayment arrives."""
-        trigger_id = 'TrustMeBroRepay_%s' % index
+        trigger_id = f'TrustMeBroRepay_{index}'
         trigger = get_trigger(trigger_id=trigger_id)
         trigger.trigger_type = TriggerType.RECEIVED
         trigger.address = repayment_address

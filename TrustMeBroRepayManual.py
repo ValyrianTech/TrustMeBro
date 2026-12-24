@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Explicit repay endpoint for the Trust Me Bro Protocol.
 
 POST {address} to trigger the payout for a loan hosted on this instance. This
@@ -22,7 +21,7 @@ class TrustMeBroRepayManual(SpellbookScript):
 
     def run(self, *args, **kwargs):
         """Trigger a payout for the requested loan address."""
-        LOG.info('Running Spellbook Script: %s' % os.path.splitext(os.path.basename(__file__))[0])
+        LOG.info(f'Running Spellbook Script: {os.path.splitext(os.path.basename(__file__))[0]}')
         common.load_env()
 
         if not isinstance(self.json, dict) or not isinstance(self.json.get('address'), str):

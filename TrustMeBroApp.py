@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Serve the Trust Me Bro Protocol single-page app.
 
 The page is assembled from the files in ./static and returned as one HTML
@@ -48,5 +47,5 @@ class TrustMeBroApp(SpellbookScript):
 
     def run(self, *args, **kwargs):
         """Serve the page."""
-        LOG.info('Running Spellbook Script: %s' % os.path.splitext(os.path.basename(__file__))[0])
+        LOG.info(f'Running Spellbook Script: {os.path.splitext(os.path.basename(__file__))[0]}')
         self.http_response = render_page()

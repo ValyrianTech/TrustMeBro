@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Distribute a repayment proportionally to a loan's lenders.
 
 Fired automatically by the Received trigger on a loan's repayment address R.
@@ -23,7 +22,7 @@ class TrustMeBroRepay(SpellbookScript):
 
     def run(self, *args, **kwargs):
         """Run the payout, if it is safe to do so."""
-        LOG.info('Running Spellbook Script: %s' % os.path.splitext(os.path.basename(__file__))[0])
+        LOG.info(f'Running Spellbook Script: {os.path.splitext(os.path.basename(__file__))[0]}')
         common.load_env()
 
         loan_address = None

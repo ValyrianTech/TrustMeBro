@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Shared helpers for the Trust Me Bro Protocol app.
 
 A loan is a BTC-denominated promise, recorded on chain:
@@ -16,6 +15,7 @@ import json
 import os
 import re
 import time
+from datetime import timezone
 
 from helpers.configurationhelpers import get_app_data_dir
 from helpers.loghelpers import LOG
@@ -172,8 +172,7 @@ def normalise_cid(cid):
         return None
 
     bare = cid.strip()
-    if bare.startswith('/ipfs/'):
-        bare = bare[len('/ipfs/'):]
+    bare = bare.removeprefix('/ipfs/')
 
     if not bare or not re.match(r'^[A-Za-z0-9]+$', bare):
         return None
@@ -235,7 +234,7 @@ def parse_deadline_utc(value):
     if not isinstance(value, str) or not value.strip():
         return None
 
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     text = value.strip()
     if text.endswith('Z'):
@@ -667,6 +666,10 @@ def run_payout(loan_address, transactions_fn, utxos_fn, get_action_fn, action_ty
         return {'status': 'settled', 'reason': 'all lenders are fully repaid'}
 
     available = sum(int(utxo.get('value') or 0) for utxo in spendable)
+    # amount == 0 means "send all available funds": a specific amount equal to
+    # the whole balance would leave no change output to absorb the transaction
+    # fee, so the framework aborts. Only when R holds more than is still owed
+    # do we send the exact outstanding amount and leave the excess as change.
     amount = 0 if available <= total_outstanding else total_outstanding
 
     record = load_loan_record(loan_address)
@@ -674,7 +677,7 @@ def run_payout(loan_address, transactions_fn, utxos_fn, get_action_fn, action_ty
         return {'status': 'error', 'reason': 'no wallet index for this loan address'}
 
     action = get_action_fn(
-        action_id='TrustMeBroRepay_%s' % loan_address[-8:],
+        action_id=f'TrustMeBroRepay_{loan_address[-8:]}',
         action_type=action_type,
     )
     action.transaction_type = transaction_type

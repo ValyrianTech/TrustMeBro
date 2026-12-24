@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Serve the Trust Me Bro borrower page.
 
 The borrower page is for the person running this instance: it can create loans
@@ -40,5 +39,5 @@ class TrustMeBroBorrower(SpellbookScript):
 
     def run(self, *args, **kwargs):
         """Serve the borrower page."""
-        LOG.info('Running Spellbook Script: %s' % os.path.splitext(os.path.basename(__file__))[0])
+        LOG.info(f'Running Spellbook Script: {os.path.splitext(os.path.basename(__file__))[0]}')
         self.http_response = render_page()

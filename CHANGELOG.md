@@ -1,0 +1,47 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Fixed
+
+- **Payout amount is sent as all available funds.** `TrustMeBroCommon.run_payout`
+  now passes `amount = 0` to `SendTransactionAction` to send all available
+  funds, which is what an under-funded or exactly-funded repayment needs: the
+  framework then subtracts the fee from the receiving outputs, so there is no
+  change output required to absorb it. It passes the specific `total_outstanding`
+  only when the repayment address `R` holds more than what is still owed,
+  leaving the excess as change back to `R`. The earlier
+  `amount = min(available, total_outstanding)` change was reverted because a
+  specific amount equal to the full available balance produces a zero/negative
+  change output that cannot absorb the fee and aborts the payout.
+
+### Added
+
+- **Expanded test coverage.** `test_trustmebro.py` grew substantially (over
+  1000 added lines of new test cases). The suite remains a `unittest` suite,
+  run under pytest.
+- **`conftest.py`** at the repo root: pytest configuration that locates the
+  installed Valyrian Spellbook root whose `apps/TrustMeBro` symlinks to this
+  checkout and puts it on `sys.path`, so the app's tests can be run directly
+  from a repo checkout.
+- **`mypy.ini`** at the repo root with `[mypy]` / `ignore_missing_imports =
+  True`.
+- **`pyproject.toml`** at the repo root with a `[tool.ruff]`
+  `target-version = "py310"` config, so ruff no longer suggests the Python
+  3.11-only `datetime.UTC` alias (UP017) on code that must stay compatible with
+  Python 3.10.
+
+### Changed
+
+- **Lint/style cleanup:** ruff auto-fixes applied; legacy `%` formatting
+  converted to f-strings and `str.format`; `str.removeprefix('/ipfs/')` replaces
+  a manual slice; and the `# -*- coding: utf-8 -*-` file headers were removed.
+- **`TrustMeBroCreate`** deadline validation was simplified (nested
+  `deadline_utc` check flattened), and the repayment trigger id is now the
+  f-string `TrustMeBroRepay_{index}` (cosmetic only; no behaviour change).
+- **`.gitignore`** now ignores the `.SWE/` directory.

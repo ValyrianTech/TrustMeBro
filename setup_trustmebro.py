@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Idempotent setup for the Trust Me Bro Protocol app.
 
 Creates the HTTP triggers that serve the app:
@@ -15,7 +14,6 @@ TrustMeBroCreate.py, one per loan.
 import os
 
 from helpers.setupscripthelpers import clean_up_triggers, spellbook_call
-
 
 ##########################################################################################################
 # Trust Me Bro Protocol triggers
@@ -49,13 +47,13 @@ clean_up_triggers(trigger_ids=[trigger['id'] for trigger in TRIGGERS])
 print('Creating triggers...')
 for trigger in TRIGGERS:
     response = spellbook_call('save_trigger', trigger['id'],
-                              '-t=%s' % trigger['type'],
+                              '-t={}'.format(trigger['type']),
                               '--multi',
-                              '-sc=%s' % trigger['script'],
-                              '-d=%s' % trigger['description'],
+                              '-sc={}'.format(trigger['script']),
+                              '-d={}'.format(trigger['description']),
                               '-st=Active')
     assert response is None
-    print('  %-22s %-14s -> %s' % (trigger['id'], trigger['type'], trigger['script']))
+    print('  {:<22} {:<14} -> {}'.format(trigger['id'], trigger['type'], trigger['script']))
 
 print('\nDone.')
 print('Inspector:  /html/TrustMeBroApp')
