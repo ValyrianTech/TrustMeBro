@@ -673,7 +673,7 @@ def run_payout(loan_address, transactions_fn, utxos_fn, get_action_fn, action_ty
         return {'status': 'error', 'reason': 'no wallet index for this loan address'}
 
     action = get_action_fn(
-        action_id='TrustMeBroRepay_%s' % loan_address[-8:],
+        action_id=f'TrustMeBroRepay_{loan_address[-8:]}',
         action_type=action_type,
     )
     action.transaction_type = transaction_type

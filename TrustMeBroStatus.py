@@ -18,7 +18,7 @@ class TrustMeBroStatus(SpellbookScript):
 
     def run(self, *args, **kwargs):
         """Handle a status request."""
-        LOG.info('Running Spellbook Script: %s' % os.path.splitext(os.path.basename(__file__))[0])
+        LOG.info(f'Running Spellbook Script: {os.path.splitext(os.path.basename(__file__))[0]}')
         common.load_env()
 
         if self._wants_list():
@@ -268,7 +268,7 @@ def _loan_document(cid):
     try:
         fetched = get_json(cid=cid)
         if not isinstance(fetched, dict):
-            raise ValueError('document is not a dict')
+            raise TypeError('document is not a dict')
         common.cache_document(cid=cid, document=fetched)
         return fetched, 'fresh'
     except Exception as ex:  # noqa: BLE001 - IPFS failure modes are many
