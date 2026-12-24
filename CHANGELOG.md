@@ -9,14 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Partial repayments paid lenders nothing.** `TrustMeBroCommon.run_payout`
-  calculated the payout amount backwards:
-  `amount = 0 if available <= total_outstanding else total_outstanding`. As a
-  result, a partial repayment whose received amount was at or below the total
-  still outstanding paid lenders nothing at all. The calculation is now
-  `amount = min(available, total_outstanding)`, so a partial repayment
-  distributes whatever has arrived at the repayment address `R`, pro-rata, up
-  to what each lender is still owed.
+- **Payout amount is sent as all available funds.** `TrustMeBroCommon.run_payout`
+  now passes `amount = 0` to `SendTransactionAction` to send all available
+  funds, which is what an under-funded or exactly-funded repayment needs: the
+  framework then subtracts the fee from the receiving outputs, so there is no
+  change output required to absorb it. It passes the specific `total_outstanding`
+  only when the repayment address `R` holds more than what is still owed,
+  leaving the excess as change back to `R`. The earlier
+  `amount = min(available, total_outstanding)` change was reverted because a
+  specific amount equal to the full available balance produces a zero/negative
+  change output that cannot absorb the fee and aborts the payout.
 
 ### Added
 
