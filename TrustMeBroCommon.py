@@ -666,7 +666,11 @@ def run_payout(loan_address, transactions_fn, utxos_fn, get_action_fn, action_ty
         return {'status': 'settled', 'reason': 'all lenders are fully repaid'}
 
     available = sum(int(utxo.get('value') or 0) for utxo in spendable)
-    amount = min(available, total_outstanding)
+    # amount == 0 means "send all available funds": a specific amount equal to
+    # the whole balance would leave no change output to absorb the transaction
+    # fee, so the framework aborts. Only when R holds more than is still owed
+    # do we send the exact outstanding amount and leave the excess as change.
+    amount = 0 if available <= total_outstanding else total_outstanding
 
     record = load_loan_record(loan_address)
     if record is None or not isinstance(record.get('bip44_index'), int):

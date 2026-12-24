@@ -208,16 +208,18 @@ class TestRunPayout(unittest.TestCase):
 
         self.assertEqual(result['status'], 'paid')
         # 227351 principal + 10% interest = 250086 owed; only 100000 available,
-        # so the payout is under-funded and sends just the available funds
+        # so the payout is under-funded: amount == 0 means "send all available",
+        # with the fee taken from the receiving outputs, and the distribution
+        # still records the full outstanding amount per lender.
         self.assertEqual(action.distribution, {lender: 250086})
-        self.assertEqual(action.amount, 100000)
+        self.assertEqual(action.amount, 0)
         self.assertEqual(action.transaction_type, TransactionType.SEND2MANY)
         self.assertEqual(action.wallet_type, 'BIP44')
         self.assertEqual(action.bip44_account, 0)
         self.assertEqual(action.bip44_index, 1000 + common.REPAYMENT_INDEX_OFFSET)
 
     def test_exact_equality_amount(self):
-        """When available equals outstanding, the full amount is paid with nothing left."""
+        """When available equals outstanding, the full amount is sent as all funds."""
         from unittest import mock
 
         from action.actiontype import ActionType
@@ -258,9 +260,11 @@ class TestRunPayout(unittest.TestCase):
             )
 
         self.assertEqual(result['status'], 'paid')
-        # 100000 principal + 10% interest = 110000 owed; available is exactly 110000
+        # 100000 principal + 10% interest = 110000 owed; available is exactly
+        # 110000, so amount == 0 sends all of it (a specific 110000 would leave
+        # no change output to absorb the fee and abort).
         self.assertEqual(action.distribution, {lender: 110000})
-        self.assertEqual(action.amount, 110000)
+        self.assertEqual(action.amount, 0)
 
     def test_caps_at_outstanding_and_returns_change(self):
         """The payout is capped at outstanding and excess is returned as change."""
