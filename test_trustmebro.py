@@ -365,6 +365,98 @@ class TestRunPayout(unittest.TestCase):
 
         self.assertEqual(result['status'], 'settled')
 
+    def test_holds_lock_across_broadcast(self):
+        """The distribution action runs while the loan lock is held."""
+        from unittest import mock
+
+        from action.actiontype import ActionType
+        from action.sendtransactionaction import TransactionType
+
+        loan = 'bc1qloan'
+        repay = 'bc1qrepay'
+        lender = 'bc1qlender'
+        borrower = 'bc1qborrower'
+
+        loan_txs = [
+            tx('seed', 100, [(borrower, 10000)], [(loan, 10000, None)], confirmations=10),
+            tx('announce', 101, [(loan, 10000)], [(loan, 7151, 'TMB1|01000|Qm1')], confirmations=9),
+            tx('lender', 102, [(lender, 100000)], [(loan, 100000, None)], confirmations=8),
+        ]
+
+        def transactions_fn(address):
+            """Return canned transactions for the requested address."""
+            return {'transactions': loan_txs if address == loan else []}
+
+        def utxos_fn(address, confirmations):
+            """Return canned UTXOs for the requested address."""
+            return {'utxos': [{'value': 110000}]}
+
+        action = mock.MagicMock()
+        action.txid = 'payouttxid'
+
+        events = []
+
+        class FakeLock:
+            """A context manager recording lock entry and exit order."""
+
+            def __enter__(self):
+                events.append('enter')
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                events.append('exit')
+                return False
+
+        def record_run():
+            """Record the broadcast and report success."""
+            events.append('run')
+            return True
+
+        action.run.side_effect = record_run
+
+        with mock.patch.object(common, 'repayment_address_for', return_value=repay), \
+             mock.patch.object(common, 'load_loan_record', return_value={'bip44_index': 1000}), \
+             mock.patch.object(common, 'loan_lock', return_value=FakeLock()):
+            result = common.run_payout(
+                loan_address=loan,
+                transactions_fn=transactions_fn,
+                utxos_fn=utxos_fn,
+                get_action_fn=lambda action_id, action_type: action,
+                action_types=(ActionType.SENDTRANSACTION, TransactionType.SEND2MANY),
+            )
+
+        self.assertEqual(result['status'], 'paid')
+        self.assertEqual(events, ['enter', 'run', 'exit'])
+
+
+class TestLoanLock(unittest.TestCase):
+    """The cross-process payout lock coordinates triggers and HTTP endpoints."""
+
+    def test_lock_file_created_and_reacquirable(self):
+        """Entering the lock creates a lock file that can be locked again."""
+        with tempfile.TemporaryDirectory() as tmp:
+            app = os.path.join(tmp, 'app')
+            with mock.patch.object(common, 'APP_DIR', app), \
+                 mock.patch.object(common, 'LOANS_DIR', os.path.join(app, 'loans')), \
+                 mock.patch.object(common, 'DOCUMENTS_DIR', os.path.join(app, 'documents')):
+                with common.loan_lock('bc1qloan'):
+                    pass
+                self.assertTrue(os.path.isfile(os.path.join(app, 'payout_bc1qloan.lock')))
+                with common.loan_lock('bc1qloan'):
+                    pass
+
+    def test_lock_released_when_body_raises(self):
+        """The lock is released even when the guarded body raises."""
+        with tempfile.TemporaryDirectory() as tmp:
+            app = os.path.join(tmp, 'app')
+            with mock.patch.object(common, 'APP_DIR', app), \
+                 mock.patch.object(common, 'LOANS_DIR', os.path.join(app, 'loans')), \
+                 mock.patch.object(common, 'DOCUMENTS_DIR', os.path.join(app, 'documents')):
+                with self.assertRaises(RuntimeError), common.loan_lock('bc1qloan'):
+                    raise RuntimeError('boom')
+                with common.loan_lock('bc1qloan'):
+                    pass
+
 
 class TestEconomics(unittest.TestCase):
     """Integer maths only; the promise is fixed in BTC, not fiat."""

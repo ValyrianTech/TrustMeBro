@@ -11,6 +11,8 @@ the loan address. ``bps`` is the interest in basis points (10000 = 100%),
 The blockchain is the loan register. This module contains no enforcement
 logic: it reads the chain, measures honour, and reports it.
 """
+import contextlib
+import fcntl
 import json
 import os
 import re
@@ -155,6 +157,32 @@ def ensure_dirs():
     for path in (APP_DIR, LOANS_DIR, DOCUMENTS_DIR):
         if not os.path.isdir(path):
             os.makedirs(path, exist_ok=True)
+
+
+@contextlib.contextmanager
+def loan_lock(loan_address):
+    """Hold an exclusive, cross-process lock for one loan's payout.
+
+    The automatic ``Received`` repayment trigger and the manual repay HTTP
+    endpoint run as separate OS processes, so a ``threading.Lock`` would not
+    coordinate them. The lock is an advisory ``flock`` on a per-loan file
+    under ``APP_DIR``, which is what lets two processes serialise the whole
+    read-compute-broadcast payout sequence and stops both from passing the
+    ``payout_pending`` check and double-paying lenders.
+
+    The lock file is deliberately never deleted: removing a lock file that
+    another process still holds open lets a third process lock a fresh inode,
+    which is the classic flock race.
+    """
+    ensure_dirs()
+    path = os.path.join(APP_DIR, f'payout_{loan_address}.lock')
+    handle = open(path, 'w')  # noqa: SIM115 - flock needs the handle across the yield
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    try:
+        yield
+    finally:
+        fcntl.flock(handle, fcntl.LOCK_UN)
+        handle.close()
 
 
 def normalise_cid(cid):
@@ -632,68 +660,69 @@ def run_payout(loan_address, transactions_fn, utxos_fn, get_action_fn, action_ty
     if not repayment_address:
         return {'status': 'error', 'reason': 'no repayment address for this loan'}
 
-    repayment_response = transactions_fn(repayment_address)
-    if not isinstance(repayment_response, dict) or 'transactions' not in repayment_response:
-        return {'status': 'deferred', 'reason': 'unable to read the repayment address'}
-    repayment_transactions = repayment_response['transactions']
+    with loan_lock(loan_address):
+        repayment_response = transactions_fn(repayment_address)
+        if not isinstance(repayment_response, dict) or 'transactions' not in repayment_response:
+            return {'status': 'deferred', 'reason': 'unable to read the repayment address'}
+        repayment_transactions = repayment_response['transactions']
 
-    if payout_pending(repayment_address, repayment_transactions):
-        return {'status': 'deferred', 'reason': 'unconfirmed payout in flight'}
+        if payout_pending(repayment_address, repayment_transactions):
+            return {'status': 'deferred', 'reason': 'unconfirmed payout in flight'}
 
-    available_response = utxos_fn(repayment_address, MIN_CONFIRMATIONS)
-    spendable = available_response.get('utxos') if isinstance(available_response, dict) else None
-    if not spendable:
-        return {'status': 'deferred', 'reason': 'no confirmed funds at the repayment address'}
+        available_response = utxos_fn(repayment_address, MIN_CONFIRMATIONS)
+        spendable = available_response.get('utxos') if isinstance(available_response, dict) else None
+        if not spendable:
+            return {'status': 'deferred', 'reason': 'no confirmed funds at the repayment address'}
 
-    loan_response = transactions_fn(loan_address)
-    loan_transactions = loan_response.get('transactions', []) if isinstance(loan_response, dict) else []
-    announcement = find_announcement(account=loan_address, transactions=loan_transactions)
-    if announcement is None:
-        return {'status': 'error', 'reason': 'no loan announcement found for this address'}
+        loan_response = transactions_fn(loan_address)
+        loan_transactions = loan_response.get('transactions', []) if isinstance(loan_response, dict) else []
+        announcement = find_announcement(account=loan_address, transactions=loan_transactions)
+        if announcement is None:
+            return {'status': 'error', 'reason': 'no loan announcement found for this address'}
 
-    funders = funding_transactions(
-        account=loan_address,
-        transactions=loan_transactions,
-        announcement_txid=announcement['txid'],
-    )
-    if not funders:
-        return {'status': 'deferred', 'reason': 'no lenders to pay'}
+        funders = funding_transactions(
+            account=loan_address,
+            transactions=loan_transactions,
+            announcement_txid=announcement['txid'],
+        )
+        if not funders:
+            return {'status': 'deferred', 'reason': 'no lenders to pay'}
 
-    paid = paid_to_lenders(repayment_address, repayment_transactions)
-    outstanding = outstanding_by_lender(funders, announcement['bps'], paid)
-    total_outstanding = sum(outstanding.values())
-    if total_outstanding == 0:
-        return {'status': 'settled', 'reason': 'all lenders are fully repaid'}
+        paid = paid_to_lenders(repayment_address, repayment_transactions)
+        outstanding = outstanding_by_lender(funders, announcement['bps'], paid)
+        total_outstanding = sum(outstanding.values())
+        if total_outstanding == 0:
+            return {'status': 'settled', 'reason': 'all lenders are fully repaid'}
 
-    available = sum(int(utxo.get('value') or 0) for utxo in spendable)
-    # amount == 0 means "send all available funds": a specific amount equal to
-    # the whole balance would leave no change output to absorb the transaction
-    # fee, so the framework aborts. Only when R holds more than is still owed
-    # do we send the exact outstanding amount and leave the excess as change.
-    amount = 0 if available <= total_outstanding else total_outstanding
+        available = sum(int(utxo.get('value') or 0) for utxo in spendable)
+        # amount == 0 means "send all available funds": a specific amount equal to
+        # the whole balance would leave no change output to absorb the transaction
+        # fee, so the framework aborts. Only when R holds more than is still owed
+        # do we send the exact outstanding amount and leave the excess as change.
+        amount = 0 if available <= total_outstanding else total_outstanding
 
-    record = load_loan_record(loan_address)
-    if record is None or not isinstance(record.get('bip44_index'), int):
-        return {'status': 'error', 'reason': 'no wallet index for this loan address'}
+        record = load_loan_record(loan_address)
+        if record is None or not isinstance(record.get('bip44_index'), int):
+            return {'status': 'error', 'reason': 'no wallet index for this loan address'}
 
-    action = get_action_fn(
-        action_id=f'TrustMeBroRepay_{loan_address[-8:]}',
-        action_type=action_type,
-    )
-    action.transaction_type = transaction_type
-    action.sending_address = repayment_address
-    action.wallet_type = WALLET_TYPE
-    action.bip44_account = BIP44_ACCOUNT
-    action.bip44_index = record['bip44_index'] + REPAYMENT_INDEX_OFFSET
-    action.amount = amount
-    action.distribution = outstanding
-    action.utxo_confirmations = MIN_CONFIRMATIONS
+        action = get_action_fn(
+            action_id=f'TrustMeBroRepay_{loan_address[-8:]}',
+            action_type=action_type,
+        )
+        action.transaction_type = transaction_type
+        action.sending_address = repayment_address
+        action.wallet_type = WALLET_TYPE
+        action.bip44_account = BIP44_ACCOUNT
+        action.bip44_index = record['bip44_index'] + REPAYMENT_INDEX_OFFSET
+        action.amount = amount
+        action.distribution = outstanding
+        action.utxo_confirmations = MIN_CONFIRMATIONS
 
-    success = action.run()
-    if not success or not action.txid:
-        return {'status': 'error', 'reason': 'distribution transaction failed'}
+        success = action.run()
+        if not success or not action.txid:
+            return {'status': 'error', 'reason': 'distribution transaction failed'}
 
-    return {'status': 'paid', 'txid': action.txid, 'loan_address': loan_address}
+        return {'status': 'paid', 'txid': action.txid, 'loan_address': loan_address}
 
 
 def hosted_loans():
