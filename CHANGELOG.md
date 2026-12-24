@@ -31,6 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from a repo checkout.
 - **`mypy.ini`** at the repo root with `[mypy]` / `ignore_missing_imports =
   True`.
+- **`pyproject.toml`** at the repo root with a `[tool.ruff]`
+  `target-version = "py310"` config, so ruff no longer suggests the Python
+  3.11-only `datetime.UTC` alias (UP017) on code that must stay compatible with
+  Python 3.10.
 
 ### Changed
 
