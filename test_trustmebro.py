@@ -763,5 +763,867 @@ class TestPage(unittest.TestCase):
         self.assertTrue(hasattr(TrustMeBroCreate, 'run'))
 
 
+import importlib
+import json
+import os
+import sys
+import tempfile
+import types
+from unittest import mock
+
+import apps.TrustMeBro.TrustMeBroApp as app_mod
+import apps.TrustMeBro.TrustMeBroBorrower as borrower_mod
+import apps.TrustMeBro.TrustMeBroCreate as create_mod
+import apps.TrustMeBro.TrustMeBroRepay as repay_mod
+import apps.TrustMeBro.TrustMeBroRepayManual as repay_manual_mod
+import apps.TrustMeBro.TrustMeBroStatus as status_mod
+from action.actiontype import ActionType
+from action.sendtransactionaction import TransactionType
+from trigger.triggertype import TriggerType
+
+ACTION_TYPES = (ActionType.SENDTRANSACTION, TransactionType.SEND2MANY)
+
+
+def _loan_transactions():
+    """A loan history: seed, announcement, then a lender's funding."""
+    return [
+        tx('seed', 100, [(ACCOUNT, 10000)], [(ACCOUNT, 10000, None)], confirmations=10),
+        tx('announce', 101, [(ACCOUNT, 10000)], [(ACCOUNT, 7151, 'TMB1|01000|Qm1')], confirmations=9),
+        tx('lender', 102, [(OTHER, 100000)], [(ACCOUNT, 100000, None)], confirmations=8),
+    ]
+
+
+class TestCreate(unittest.TestCase):
+    """The two-step create flow: dispatch, prepare, full, announce, arm."""
+
+    def test_run_non_dict_json(self):
+        """A non-dict JSON body is rejected."""
+        script = create_mod.TrustMeBroCreate(json='not a dict')
+        with mock.patch.object(common, 'load_env'):
+            script.run()
+        self.assertEqual(script.http_response, {'error': 'Expected a JSON body'})
+
+    def test_prepare(self):
+        """action=prepare derives a fresh address and a funding minimum."""
+        script = create_mod.TrustMeBroCreate(json={'action': 'prepare'})
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(common, 'LOANS_DIR', tmp), \
+             mock.patch.object(common, 'load_env'), \
+             mock.patch.object(create_mod, 'get_address_from_wallet', return_value=ACCOUNT), \
+             mock.patch.object(create_mod, 'get_minimum_output_value', return_value=5000), \
+             mock.patch.object(common, 'make_qr_data_uri', return_value='data:image/png;base64,xxx'):
+            script.run()
+        self.assertEqual(script.http_response['action'], 'prepare')
+        self.assertEqual(script.http_response['bip44_index'], 1000)
+        self.assertEqual(script.http_response['loan_address'], ACCOUNT)
+        self.assertEqual(script.http_response['minimum_funding_sats'], 10000)
+
+    def test_full_success(self):
+        """action=full pins a document and returns a prepared address."""
+        script = create_mod.TrustMeBroCreate(json={'action': 'full', 'interest_percent': 10.0})
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(common, 'LOANS_DIR', tmp), \
+             mock.patch.object(common, 'load_env'), \
+             mock.patch.object(common, 'build_document', return_value={'interest_percent': 10.0}), \
+             mock.patch('helpers.ipfshelpers.add_json', return_value='/ipfs/QmABC'), \
+             mock.patch.object(common, 'normalise_cid', return_value='QmABC'), \
+             mock.patch.object(create_mod, 'get_address_from_wallet', return_value=ACCOUNT), \
+             mock.patch.object(create_mod, 'get_minimum_output_value', return_value=5000), \
+             mock.patch.object(common, 'make_qr_data_uri', return_value='data:image/png;base64,xxx'):
+            script.run()
+        self.assertEqual(script.http_response['action'], 'full')
+        self.assertEqual(script.http_response['cid'], 'QmABC')
+        self.assertEqual(script.http_response['bps'], 1000)
+
+    def test_full_document_none(self):
+        """A missing rate is rejected with an error."""
+        script = create_mod.TrustMeBroCreate(json={'action': 'full', 'interest_percent': 10.0})
+        with mock.patch.object(common, 'load_env'), \
+             mock.patch.object(common, 'build_document', return_value=None):
+            script.run()
+        self.assertEqual(script.http_response, {'error': 'interest_percent must be a non-negative number'})
+
+    def test_full_invalid_deadline(self):
+        """An unparseable deadline is rejected."""
+        script = create_mod.TrustMeBroCreate(json={'action': 'full', 'interest_percent': 10.0, 'deadline_utc': 'bad'})
+        with mock.patch.object(common, 'load_env'), \
+             mock.patch.object(common, 'build_document', return_value={'interest_percent': 10.0, 'deadline_utc': 'bad'}), \
+             mock.patch.object(common, 'parse_deadline_utc', return_value=None):
+            script.run()
+        self.assertEqual(script.http_response, {'error': 'deadline_utc is not a valid date/time'})
+
+    def test_full_add_json_raises(self):
+        """An IPFS pin failure is reported as an error."""
+        script = create_mod.TrustMeBroCreate(json={'action': 'full', 'interest_percent': 10.0})
+        with mock.patch.object(common, 'load_env'), \
+             mock.patch.object(common, 'build_document', return_value={'interest_percent': 10.0}), \
+             mock.patch('helpers.ipfshelpers.add_json', side_effect=Exception('boom')):
+            script.run()
+        self.assertEqual(script.http_response, {'error': 'Unable to pin the terms document to IPFS'})
+
+    def test_full_normalise_cid_none(self):
+        """An unusable IPFS CID is reported as an error."""
+        script = create_mod.TrustMeBroCreate(json={'action': 'full', 'interest_percent': 10.0})
+        with mock.patch.object(common, 'load_env'), \
+             mock.patch.object(common, 'build_document', return_value={'interest_percent': 10.0}), \
+             mock.patch('helpers.ipfshelpers.add_json', return_value='/ipfs/QmABC'), \
+             mock.patch.object(common, 'normalise_cid', return_value=None):
+            script.run()
+        self.assertEqual(script.http_response, {'error': 'IPFS returned an unusable content identifier'})
+
+    def test_announce_missing_index(self):
+        """A missing bip44_index is rejected."""
+        script = create_mod.TrustMeBroCreate(json={'action': 'announce'})
+        with mock.patch.object(common, 'load_env'):
+            script.run()
+        self.assertEqual(script.http_response, {'error': 'bip44_index is required (call action=prepare first)'})
+
+    def test_announce_bad_interest(self):
+        """A non-numeric interest percent is rejected."""
+        script = create_mod.TrustMeBroCreate(json={'action': 'announce', 'bip44_index': 1000, 'interest_percent': 'x'})
+        with mock.patch.object(common, 'load_env'):
+            script.run()
+        self.assertEqual(script.http_response, {'error': 'interest_percent must be a non-negative number'})
+
+    def test_announce_bad_cid(self):
+        """An invalid CID is rejected."""
+        script = create_mod.TrustMeBroCreate(json={'action': 'announce', 'bip44_index': 1000, 'interest_percent': 10.0, 'cid': 'Qm-abc'})
+        with mock.patch.object(common, 'load_env'):
+            script.run()
+        self.assertEqual(script.http_response, {'error': 'cid is required and must be a valid content identifier'})
+
+    def test_announce_encode_failure(self):
+        """An unencodable announcement is rejected."""
+        script = create_mod.TrustMeBroCreate(json={'action': 'announce', 'bip44_index': 1000, 'interest_percent': 1000000.0, 'cid': 'QmABC'})
+        with mock.patch.object(common, 'load_env'):
+            script.run()
+        self.assertEqual(script.http_response, {'error': 'Unable to encode the announcement payload'})
+
+    def test_announce_already_announced(self):
+        """An address that already has an announcement is rejected."""
+        script = create_mod.TrustMeBroCreate(json={'action': 'announce', 'bip44_index': 1000, 'interest_percent': 10.0, 'cid': 'QmABC'})
+        with mock.patch.object(common, 'load_env'), \
+             mock.patch.object(create_mod, 'get_address_from_wallet', return_value=ACCOUNT), \
+             mock.patch.object(common, 'load_loan_record', return_value={'announcement_txid': 'txid'}):
+            script.run()
+        self.assertEqual(script.http_response, {'error': 'This address already has a loan announcement'})
+
+    def test_announce_no_utxos(self):
+        """An unfunded address is rejected."""
+        script = create_mod.TrustMeBroCreate(json={'action': 'announce', 'bip44_index': 1000, 'interest_percent': 10.0, 'cid': 'QmABC'})
+        with mock.patch.object(common, 'load_env'), \
+             mock.patch.object(create_mod, 'get_address_from_wallet', return_value=ACCOUNT), \
+             mock.patch.object(common, 'load_loan_record', return_value=None), \
+             mock.patch.object(common, 'utxos', return_value={}), \
+             mock.patch.object(create_mod, 'get_minimum_output_value', return_value=5000):
+            script.run()
+        self.assertIn('has no confirmed funds', script.http_response['error'])
+
+    def test_announce_broadcast_fails(self):
+        """A failed announcement broadcast is reported as an error."""
+        script = create_mod.TrustMeBroCreate(json={'action': 'announce', 'bip44_index': 1000, 'interest_percent': 10.0, 'cid': 'QmABC'})
+        action = mock.MagicMock()
+        action.run.return_value = False
+        action.txid = None
+        with mock.patch.object(common, 'load_env'), \
+             mock.patch.object(create_mod, 'get_address_from_wallet', return_value=ACCOUNT), \
+             mock.patch.object(common, 'load_loan_record', return_value=None), \
+             mock.patch.object(common, 'utxos', return_value={'utxos': [{'value': 10000}]}), \
+             mock.patch.object(create_mod, 'get_action', return_value=action):
+            script.run()
+        self.assertEqual(script.http_response, {'error': 'Broadcasting the announcement transaction failed'})
+
+    def test_announce_success(self):
+        """The success path broadcasts, arms repayment and persists a record."""
+        script = create_mod.TrustMeBroCreate(json={
+            'action': 'announce',
+            'bip44_index': 1000,
+            'interest_percent': 10.0,
+            'cid': 'QmABC',
+        })
+        loan_addr = ACCOUNT
+        repay_addr = OTHER
+        action = mock.MagicMock()
+        action.txid = 'anntxid'
+        action.run.return_value = True
+        trigger = mock.MagicMock()
+
+        def fake_address(account=None, index=None):
+            return loan_addr if index == 1000 else repay_addr
+
+        with mock.patch.object(common, 'load_env'), \
+             mock.patch.object(create_mod, 'get_address_from_wallet', side_effect=fake_address), \
+             mock.patch.object(common, 'load_loan_record', return_value=None), \
+             mock.patch.object(common, 'utxos', return_value={'utxos': [{'value': 10000}]}), \
+             mock.patch.object(create_mod, 'get_action', return_value=action), \
+             mock.patch.object(common, 'save_repayment_address') as save_repay, \
+             mock.patch.object(common, 'save_loan_record') as save_record, \
+             mock.patch.object(create_mod, 'get_trigger', return_value=trigger), \
+             mock.patch.object(common, 'make_qr_data_uri', return_value='data:image/png;base64,xxx'):
+            script.run()
+
+        self.assertEqual(script.http_response['action'], 'announce')
+        self.assertEqual(script.http_response['loan_address'], loan_addr)
+        self.assertEqual(script.http_response['repayment_address'], repay_addr)
+        self.assertEqual(script.http_response['announcement_txid'], 'anntxid')
+        save_repay.assert_called_once_with(loan_addr, repay_addr)
+        save_record.assert_called_once()
+        record = save_record.call_args[0][0]
+        self.assertEqual(record['address'], loan_addr)
+        self.assertEqual(record['bps'], 1000)
+        self.assertEqual(record['cid'], 'QmABC')
+        self.assertEqual(record['repayment_trigger_id'], 'TrustMeBroRepay_1000')
+
+    def test_arm_repayment(self):
+        """_arm_repayment configures a Received trigger and saves it."""
+        script = create_mod.TrustMeBroCreate(json={})
+        trigger = mock.MagicMock()
+        with mock.patch.object(create_mod, 'get_trigger', return_value=trigger):
+            script._arm_repayment(ACCOUNT, OTHER, 1000)
+        self.assertEqual(trigger.trigger_type, TriggerType.RECEIVED)
+        self.assertEqual(trigger.address, OTHER)
+        self.assertEqual(trigger.amount, 1)
+        self.assertTrue(trigger.script.endswith('TrustMeBroRepay.py'))
+        self.assertTrue(trigger.multi)
+        self.assertEqual(trigger.data, {'loan_address': ACCOUNT})
+        self.assertEqual(trigger.status, 'Active')
+        self.assertTrue(trigger.self_destruct > 0)
+        trigger.save.assert_called_once()
+
+    def test_next_loan_index_skips_used(self):
+        """The next index skips indices already used by stored records."""
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(common, 'LOANS_DIR', tmp):
+            for idx in (1000, 1001):
+                with open(os.path.join(tmp, f'addr{idx}.json'), 'w') as handle:
+                    json.dump({'address': f'addr{idx}', 'bip44_index': idx}, handle)
+            self.assertEqual(create_mod.next_loan_index(), 1002)
+
+    def test_next_loan_index_empty_and_missing(self):
+        """A missing or empty loans directory yields the base index."""
+        with mock.patch.object(common, 'LOANS_DIR', '/nonexistent/loans/dir'):
+            self.assertEqual(create_mod.next_loan_index(), 1000)
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(common, 'LOANS_DIR', tmp):
+            with open(os.path.join(tmp, 'notes.txt'), 'w') as handle:
+                handle.write('ignore me')
+            with open(os.path.join(tmp, 'weird.json'), 'w') as handle:
+                json.dump({'address': 'x'}, handle)
+            self.assertEqual(create_mod.next_loan_index(), 1000)
+
+
+class TestStatusRun(unittest.TestCase):
+    """Dispatch inside TrustMeBroStatus.run()."""
+
+    def test_run_wants_list(self):
+        """A list request returns the hosted loan list."""
+        script = status_mod.TrustMeBroStatus(json={'list': 1})
+        with mock.patch.object(common, 'load_env'), \
+             mock.patch.object(status_mod, 'build_hosted_list', return_value={'loans': [], 'count': 0}):
+            script.run()
+        self.assertEqual(script.http_response, {'loans': [], 'count': 0})
+
+    def test_run_funded_probe(self):
+        """A funded probe returns the funding probe."""
+        script = status_mod.TrustMeBroStatus(json={'funded': ACCOUNT})
+        with mock.patch.object(common, 'load_env'), \
+             mock.patch.object(status_mod, 'valid_address', return_value=True), \
+             mock.patch.object(status_mod, 'build_funded_probe', return_value={'funded': True}):
+            script.run()
+        self.assertEqual(script.http_response, {'funded': True})
+
+    def test_run_funded_probe_invalid(self):
+        """An invalid funded probe address is rejected."""
+        script = status_mod.TrustMeBroStatus(json={'funded': 'bad'})
+        with mock.patch.object(common, 'load_env'), \
+             mock.patch.object(status_mod, 'valid_address', return_value=False):
+            script.run()
+        self.assertEqual(script.http_response, {'error': 'Not a valid Bitcoin address'})
+
+    def test_run_missing_address(self):
+        """A request with no address is rejected."""
+        script = status_mod.TrustMeBroStatus(json={})
+        with mock.patch.object(common, 'load_env'):
+            script.run()
+        self.assertEqual(script.http_response, {'error': 'No loan address supplied'})
+
+    def test_run_invalid_address(self):
+        """An invalid loan address is rejected."""
+        script = status_mod.TrustMeBroStatus(json={'address': 'bad'})
+        with mock.patch.object(common, 'load_env'), \
+             mock.patch.object(status_mod, 'valid_address', return_value=False):
+            script.run()
+        self.assertEqual(script.http_response, {'error': 'Not a valid Bitcoin address'})
+
+    def test_run_valid_address(self):
+        """A valid address returns a status report."""
+        script = status_mod.TrustMeBroStatus(json={'address': ACCOUNT})
+        with mock.patch.object(common, 'load_env'), \
+             mock.patch.object(status_mod, 'valid_address', return_value=True), \
+             mock.patch.object(status_mod, 'build_status', return_value={'found': True}):
+            script.run()
+        self.assertEqual(script.http_response, {'found': True})
+
+
+class TestStatusRequestParsing(unittest.TestCase):
+    """The address/funded/list extraction helpers."""
+
+    def test_funded_probe_address(self):
+        """The funded probe address is read from json or data['query']."""
+        self.assertEqual(status_mod.TrustMeBroStatus(json={'funded': '  addr  '})._funded_probe_address(), 'addr')
+        self.assertEqual(status_mod.TrustMeBroStatus(data={'query': {'funded': '  addr2 '}})._funded_probe_address(), 'addr2')
+        self.assertIsNone(status_mod.TrustMeBroStatus(json={})._funded_probe_address())
+        self.assertIsNone(status_mod.TrustMeBroStatus(json={'funded': 123})._funded_probe_address())
+        self.assertIsNone(status_mod.TrustMeBroStatus(data={'query': {}})._funded_probe_address())
+
+    def test_wants_list(self):
+        """The list flag is read from json or data['query'], in any truthy form."""
+        for j in ({'list': True}, {'list': 1}, {'list': '1'}, {'list': 'true'}):
+            with self.subTest(json=j):
+                self.assertTrue(status_mod.TrustMeBroStatus(json=j)._wants_list())
+        self.assertFalse(status_mod.TrustMeBroStatus(json={'list': 0})._wants_list())
+        self.assertFalse(status_mod.TrustMeBroStatus(json={})._wants_list())
+        self.assertTrue(status_mod.TrustMeBroStatus(data={'query': {'list': 'true'}})._wants_list())
+        self.assertFalse(status_mod.TrustMeBroStatus(data={'query': {}})._wants_list())
+
+    def test_requested_address(self):
+        """The loan address is read from json or data['query']."""
+        self.assertEqual(status_mod.TrustMeBroStatus(json={'address': '  x '})._requested_address(), 'x')
+        self.assertEqual(status_mod.TrustMeBroStatus(data={'query': {'address': ' y '}})._requested_address(), 'y')
+        self.assertIsNone(status_mod.TrustMeBroStatus(json={})._requested_address())
+        self.assertIsNone(status_mod.TrustMeBroStatus(json={'address': 5})._requested_address())
+
+
+class TestStatusBuilders(unittest.TestCase):
+    """build_status / build_funded_probe / repayment history / document fetch."""
+
+    def test_build_status_no_transactions(self):
+        """An explorer failure yields an error dict."""
+        with mock.patch.object(common, 'transactions', return_value={'error': 'boom'}):
+            self.assertEqual(status_mod.build_status(ACCOUNT),
+                             {'error': 'Unable to fetch transactions from the block explorer'})
+
+    def test_build_status_not_found(self):
+        """A history without an announcement reports found=False."""
+        with mock.patch.object(common, 'transactions', return_value={'transactions': []}):
+            result = status_mod.build_status(ACCOUNT)
+        self.assertFalse(result['found'])
+        self.assertEqual(result['message'], 'No Trust Me Bro loan announcement found for this address')
+
+    def test_build_status_block_deadline(self):
+        """A block deadline is checked against the latest block height."""
+        with mock.patch.object(common, 'transactions', return_value={'transactions': _loan_transactions()}), \
+             mock.patch.object(common, 'repayment_address_for', return_value=None), \
+             mock.patch.object(common, 'load_loan_record', return_value=None), \
+             mock.patch.object(status_mod, '_loan_document', return_value=({'deadline_block': 900000}, 'fresh')), \
+             mock.patch.object(common, 'latest_block', return_value={'block': {'height': 900001}}):
+            result = status_mod.build_status(ACCOUNT, include_qr=False)
+        self.assertTrue(result['status']['deadline_missed'])
+
+    def test_build_funded_probe_error(self):
+        """A utxo fetch failure returns funded=False with an error."""
+        with mock.patch.object(common, 'utxos', return_value={'error': 'boom'}):
+            result = status_mod.build_funded_probe(ACCOUNT)
+        self.assertFalse(result['funded'])
+        self.assertEqual(result['utxo_count'], 0)
+        self.assertEqual(result['confirmed_sats'], 0)
+
+    def test_build_funded_probe_funded(self):
+        """UTXOs with values are summed into confirmed_sats."""
+        with mock.patch.object(common, 'utxos', return_value={'utxos': [{'value': 100}, {'value': 50}]}):
+            result = status_mod.build_funded_probe(ACCOUNT)
+        self.assertTrue(result['funded'])
+        self.assertEqual(result['utxo_count'], 2)
+        self.assertEqual(result['confirmed_sats'], 150)
+
+    def test_build_funded_probe_unfunded(self):
+        """No UTXOs yields funded=False."""
+        with mock.patch.object(common, 'utxos', return_value={'utxos': []}):
+            result = status_mod.build_funded_probe(ACCOUNT)
+        self.assertFalse(result['funded'])
+        self.assertEqual(result['utxo_count'], 0)
+
+    def test_repayment_history(self):
+        """Only confirmed payments into R are summed into history."""
+        repay = OTHER
+        txs = [
+            tx('low', 100, [(ACCOUNT, 5000)], [(repay, 5000, None)], confirmations=0),
+            tx('good', 101, [(ACCOUNT, 1000)], [(repay, 1000, None), (repay, 2000, None)], confirmations=5),
+            tx('none', 102, [(ACCOUNT, 1000)], [(ACCOUNT, 3000, None)], confirmations=5),
+        ]
+        with mock.patch.object(common, 'transactions', return_value={'transactions': txs}):
+            history = status_mod._repayment_history(repay)
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]['txid'], 'good')
+        self.assertEqual(history[0]['value'], 3000)
+
+    def test_repayment_history_no_transactions(self):
+        """A failed fetch yields an empty history."""
+        with mock.patch.object(common, 'transactions', return_value={'error': 'boom'}):
+            self.assertEqual(status_mod._repayment_history(OTHER), [])
+
+    def test_loan_document_cached(self):
+        """A fresh cache hit returns 'cached' without a network call."""
+        doc = {'interest_percent': 10.0}
+        with mock.patch.object(common, 'cached_document', return_value=(doc, 100)):
+            self.assertEqual(status_mod._loan_document('QmABC'), (doc, 'cached'))
+
+    def test_loan_document_fresh(self):
+        """A successful IPFS fetch caches and returns 'fresh'."""
+        doc = {'interest_percent': 10.0}
+        with mock.patch.object(common, 'cached_document', return_value=(None, None)), \
+             mock.patch('helpers.ipfshelpers.get_json', return_value=doc), \
+             mock.patch.object(common, 'cache_document') as cache:
+            self.assertEqual(status_mod._loan_document('QmABC'), (doc, 'fresh'))
+            cache.assert_called_once_with(cid='QmABC', document=doc)
+
+    def test_loan_document_stale_cache(self):
+        """A failed fetch falls back to a stale cache."""
+        doc = {'interest_percent': 10.0}
+        with mock.patch.object(common, 'cached_document', return_value=(doc, 99999999)), \
+             mock.patch('helpers.ipfshelpers.get_json', side_effect=Exception('boom')):
+            self.assertEqual(status_mod._loan_document('QmABC'), (doc, 'stale-cache'))
+
+    def test_loan_document_unavailable(self):
+        """A failed fetch with no cache is 'unavailable'."""
+        with mock.patch.object(common, 'cached_document', return_value=(None, None)), \
+             mock.patch('helpers.ipfshelpers.get_json', side_effect=Exception('boom')):
+            self.assertEqual(status_mod._loan_document('QmABC'), (None, 'unavailable'))
+
+    def test_loan_document_non_dict(self):
+        """A non-dict IPFS response is treated as a failure."""
+        with mock.patch.object(common, 'cached_document', return_value=(None, None)), \
+             mock.patch('helpers.ipfshelpers.get_json', return_value='not a dict'):
+            self.assertEqual(status_mod._loan_document('QmABC'), (None, 'unavailable'))
+
+
+class TestComputeLoanStatusInvalidDeadline(unittest.TestCase):
+    """An unparseable deadline string must not crash status derivation."""
+
+    def test_invalid_utc_deadline_is_not_missed(self):
+        """A deadline that fails to parse is not reported as missed."""
+        status = compute_loan_status(1000, 1100, 100, {'utc': 'not-a-date'}, now=1767225600)
+        self.assertFalse(status['deadline_missed'])
+
+
+class TestRepay(unittest.TestCase):
+    """The automatic repayment trigger."""
+
+    def test_run_with_data_address(self):
+        """A loan address supplied in data drives the payout."""
+        script = repay_mod.TrustMeBroRepay(data={'loan_address': ACCOUNT})
+        with mock.patch.object(common, 'load_env'), \
+             mock.patch.object(common, 'run_payout', return_value={'status': 'paid'}) as payout:
+            script.run()
+        self.assertEqual(script.http_response, {'status': 'paid'})
+        self.assertEqual(payout.call_args[1]['loan_address'], ACCOUNT)
+
+    def test_run_from_trigger_record(self):
+        """A matching trigger record supplies the loan address."""
+        script = repay_mod.TrustMeBroRepay(trigger_id='TrustMeBroRepay_1000')
+        records = [{'address': ACCOUNT, 'repayment_trigger_id': 'TrustMeBroRepay_1000'}]
+        with mock.patch.object(common, 'load_env'), \
+             mock.patch.object(common, 'hosted_loans', return_value=records), \
+             mock.patch.object(common, 'run_payout', return_value={'status': 'paid'}) as payout:
+            script.run()
+        self.assertEqual(script.http_response, {'status': 'paid'})
+        self.assertEqual(payout.call_args[1]['loan_address'], ACCOUNT)
+
+    def test_run_unknown_loan(self):
+        """No resolvable loan yields an error."""
+        script = repay_mod.TrustMeBroRepay(data={}, trigger_id='unknown')
+        with mock.patch.object(common, 'load_env'), \
+             mock.patch.object(common, 'hosted_loans', return_value=[]):
+            script.run()
+        self.assertEqual(script.http_response, {'error': 'Unknown loan for this repayment trigger'})
+
+    def test_record_from_trigger(self):
+        """The trigger-id lookup handles non-str ids and misses."""
+        self.assertIsNone(repay_mod.TrustMeBroRepay(trigger_id=123)._record_from_trigger())
+        with mock.patch.object(common, 'hosted_loans', return_value=[]):
+            self.assertIsNone(repay_mod.TrustMeBroRepay(trigger_id='nope')._record_from_trigger())
+        records = [{'address': ACCOUNT, 'repayment_trigger_id': 'TMB_1'}]
+        with mock.patch.object(common, 'hosted_loans', return_value=records):
+            self.assertEqual(repay_mod.TrustMeBroRepay(trigger_id='TMB_1')._record_from_trigger(), ACCOUNT)
+
+
+class TestRepayManual(unittest.TestCase):
+    """The manual repayment endpoint."""
+
+    def test_run_non_dict_json(self):
+        """A non-dict body is rejected."""
+        script = repay_manual_mod.TrustMeBroRepayManual(json='not a dict')
+        with mock.patch.object(common, 'load_env'):
+            script.run()
+        self.assertEqual(script.http_response, {'error': 'Expected a JSON body with an address'})
+
+    def test_run_no_address(self):
+        """A body without an address is rejected."""
+        script = repay_manual_mod.TrustMeBroRepayManual(json={})
+        with mock.patch.object(common, 'load_env'):
+            script.run()
+        self.assertEqual(script.http_response, {'error': 'Expected a JSON body with an address'})
+
+    def test_run_invalid_address(self):
+        """An invalid address is rejected."""
+        script = repay_manual_mod.TrustMeBroRepayManual(json={'address': 'bad'})
+        with mock.patch.object(common, 'load_env'), \
+             mock.patch.object(repay_manual_mod, 'valid_address', return_value=False):
+            script.run()
+        self.assertEqual(script.http_response, {'error': 'Not a valid Bitcoin address'})
+
+    def test_run_not_hosted(self):
+        """A loan not hosted locally is rejected."""
+        script = repay_manual_mod.TrustMeBroRepayManual(json={'address': ACCOUNT})
+        with mock.patch.object(common, 'load_env'), \
+             mock.patch.object(repay_manual_mod, 'valid_address', return_value=True), \
+             mock.patch.object(common, 'load_loan_record', return_value=None):
+            script.run()
+        self.assertEqual(script.http_response, {'error': 'This loan is not hosted on this instance'})
+
+    def test_run_success(self):
+        """A hosted loan triggers a payout."""
+        script = repay_manual_mod.TrustMeBroRepayManual(json={'address': ACCOUNT})
+        with mock.patch.object(common, 'load_env'), \
+             mock.patch.object(repay_manual_mod, 'valid_address', return_value=True), \
+             mock.patch.object(common, 'load_loan_record', return_value={'bip44_index': 1000}), \
+             mock.patch.object(common, 'run_payout', return_value={'status': 'paid'}) as payout:
+            script.run()
+        self.assertEqual(script.http_response, {'status': 'paid'})
+        self.assertEqual(payout.call_args[1]['loan_address'], ACCOUNT)
+
+
+class TestPageReadMissing(unittest.TestCase):
+    """Missing static assets degrade to empty strings without crashing."""
+
+    def test_app_read_missing_file(self):
+        """_read returns '' for a missing file."""
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(app_mod, 'STATIC_DIR', tmp):
+            self.assertEqual(app_mod._read('does-not-exist.txt'), '')
+
+    def test_app_render_page_with_missing_assets(self):
+        """A missing static dir yields an empty page, not a crash."""
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(app_mod, 'STATIC_DIR', tmp):
+            self.assertEqual(app_mod.render_page(), '')
+
+    def test_borrower_read_missing_file(self):
+        """_read returns '' for a missing file on the borrower module."""
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(borrower_mod, 'STATIC_DIR', tmp):
+            self.assertEqual(borrower_mod._read('does-not-exist.txt'), '')
+
+    def test_app_run(self):
+        """The inspector script renders the page into http_response."""
+        script = app_mod.TrustMeBroApp()
+        script.run()
+        self.assertIn('<style>', script.http_response)
+        self.assertIn('<script>', script.http_response)
+
+    def test_borrower_run(self):
+        """The borrower script renders the page into http_response."""
+        script = borrower_mod.TrustMeBroBorrower()
+        script.run()
+        self.assertIn('<style>', script.http_response)
+        self.assertIn('<script>', script.http_response)
+
+
+class TestCommonPersistence(unittest.TestCase):
+    """Loan records, repayment maps and document cache, on a temp filesystem."""
+
+    def test_ensure_dirs_creates(self):
+        """ensure_dirs creates the loans and documents directories."""
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(common, 'APP_DIR', os.path.join(tmp, 'app')), \
+                 mock.patch.object(common, 'LOANS_DIR', os.path.join(tmp, 'app', 'loans')), \
+                 mock.patch.object(common, 'DOCUMENTS_DIR', os.path.join(tmp, 'app', 'documents')):
+                common.ensure_dirs()
+            self.assertTrue(os.path.isdir(os.path.join(tmp, 'app', 'loans')))
+            self.assertTrue(os.path.isdir(os.path.join(tmp, 'app', 'documents')))
+
+    def test_save_and_load_loan_record(self):
+        """A saved record round-trips through load_loan_record."""
+        record = {'address': ACCOUNT, 'bip44_index': 1000, 'bps': 1000}
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(common, 'APP_DIR', os.path.join(tmp, 'app')), \
+             mock.patch.object(common, 'LOANS_DIR', os.path.join(tmp, 'app', 'loans')), \
+             mock.patch.object(common, 'DOCUMENTS_DIR', os.path.join(tmp, 'app', 'documents')):
+            common.save_loan_record(record)
+            self.assertEqual(common.load_loan_record(ACCOUNT), record)
+
+    def test_load_loan_record_missing_and_malformed(self):
+        """A missing or malformed record yields None."""
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(common, 'LOANS_DIR', tmp):
+            self.assertIsNone(common.load_loan_record(ACCOUNT))
+            with open(os.path.join(tmp, f'{ACCOUNT}.json'), 'w') as handle:
+                handle.write('not json')
+            self.assertIsNone(common.load_loan_record(ACCOUNT))
+
+    def test_repayment_address_round_trip(self):
+        """A repayment address survives a save/load cycle."""
+        with tempfile.TemporaryDirectory() as tmp:
+            app = os.path.join(tmp, 'app')
+            with mock.patch.object(common, 'APP_DIR', app), \
+                 mock.patch.object(common, 'LOANS_DIR', os.path.join(app, 'loans')), \
+                 mock.patch.object(common, 'DOCUMENTS_DIR', os.path.join(app, 'documents')):
+                common.save_repayment_address(ACCOUNT, OTHER)
+                self.assertEqual(common.repayment_address_for(ACCOUNT), OTHER)
+                self.assertIsNone(common.repayment_address_for('bc1qmissing'))
+
+    def test_repayment_address_malformed(self):
+        """A malformed repayment map is treated as empty."""
+        with tempfile.TemporaryDirectory() as tmp:
+            app = os.path.join(tmp, 'app')
+            os.makedirs(app)
+            with open(os.path.join(app, 'repayment_addresses.json'), 'w') as handle:
+                handle.write('not json')
+            with mock.patch.object(common, 'APP_DIR', app), \
+                 mock.patch.object(common, 'LOANS_DIR', os.path.join(app, 'loans')), \
+                 mock.patch.object(common, 'DOCUMENTS_DIR', os.path.join(app, 'documents')):
+                self.assertIsNone(common.repayment_address_for(ACCOUNT))
+                common.save_repayment_address(ACCOUNT, OTHER)
+                self.assertEqual(common.repayment_address_for(ACCOUNT), OTHER)
+
+    def test_cache_and_cached_document(self):
+        """Documents are cached, read back, and survive malformed files."""
+        doc = {'interest_percent': 10.0}
+        with tempfile.TemporaryDirectory() as tmp:
+            app = os.path.join(tmp, 'app')
+            with mock.patch.object(common, 'APP_DIR', app), \
+                 mock.patch.object(common, 'LOANS_DIR', os.path.join(app, 'loans')), \
+                 mock.patch.object(common, 'DOCUMENTS_DIR', os.path.join(app, 'documents')):
+                common.cache_document('QmABC', doc)
+                got, age = common.cached_document('QmABC')
+                self.assertEqual(got, doc)
+                self.assertGreaterEqual(age, 0)
+                self.assertEqual(common.cached_document('QmMissing'), (None, None))
+                with open(os.path.join(app, 'documents', 'QmBad.json'), 'w') as handle:
+                    handle.write('not json')
+                self.assertEqual(common.cached_document('QmBad'), (None, None))
+
+    def test_hosted_loans(self):
+        """hosted_loans lists records newest-first, skipping junk."""
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(common, 'LOANS_DIR', tmp):
+            with open(os.path.join(tmp, 'a.json'), 'w') as handle:
+                json.dump({'address': 'a', 'created_at': 1}, handle)
+            with open(os.path.join(tmp, 'b.json'), 'w') as handle:
+                json.dump({'address': 'b', 'created_at': 5}, handle)
+            with open(os.path.join(tmp, 'note.txt'), 'w') as handle:
+                handle.write('ignore')
+            with open(os.path.join(tmp, 'c.json'), 'w') as handle:
+                handle.write('not json')
+            records = common.hosted_loans()
+            self.assertEqual([r['address'] for r in records], ['b', 'a'])
+
+    def test_hosted_loans_missing_dir(self):
+        """A missing loans directory yields an empty list."""
+        with mock.patch.object(common, 'LOANS_DIR', '/nonexistent/loans/dir'):
+            self.assertEqual(common.hosted_loans(), [])
+
+
+class TestCommonEdgeCases(unittest.TestCase):
+    """Miscellaneous branches in the shared module."""
+
+    def test_build_document_non_dict(self):
+        """A non-dict terms object is rejected."""
+        self.assertIsNone(common.build_document('not a dict'))
+        self.assertIsNone(common.build_document(None))
+
+    def test_encode_rejects_invalid_cid(self):
+        """An invalid CID cannot be encoded."""
+        self.assertIsNone(common.encode_op_return(1000, 'Qm-abc'))
+
+    def test_funding_ignores_no_output_to_account(self):
+        """A transaction without an output to the account is not funding."""
+        txs = [tx('tx3', 102, [(OTHER, 5000)], [(OTHER, 5000, None)], confirmations=5)]
+        self.assertEqual(common.funding_transactions(ACCOUNT, txs, announcement_txid='tx2'), [])
+
+    def test_funding_ignores_zero_value_output(self):
+        """A zero-value output to the account is not funding."""
+        txs = [tx('tx3', 102, [(OTHER, 5000)], [(ACCOUNT, 0, None)], confirmations=5)]
+        self.assertEqual(common.funding_transactions(ACCOUNT, txs, announcement_txid='tx2'), [])
+
+    def test_make_qr_data_uri_failure(self):
+        """A QR generation failure yields None."""
+        with mock.patch('helpers.qrhelpers.generate_qr', side_effect=Exception('boom')):
+            self.assertIsNone(common.make_qr_data_uri('addr'))
+
+    def test_parse_deadline(self):
+        """parse_deadline extracts utc/block deadlines or None."""
+        self.assertIsNone(common.parse_deadline('not a dict'))
+        self.assertIsNone(common.parse_deadline({}))
+        self.assertEqual(common.parse_deadline({'deadline_utc': '2027-01-01T00:00'}), {'utc': '2027-01-01T00:00'})
+        self.assertEqual(common.parse_deadline({'deadline_block': 900000}), {'block': 900000})
+        self.assertEqual(common.parse_deadline({'deadline_utc': '2027-01-01T00:00', 'deadline_block': 900000}),
+                         {'utc': '2027-01-01T00:00', 'block': 900000})
+
+    def test_document_rate_non_numeric(self):
+        """A non-numeric document rate does not match."""
+        self.assertFalse(common.document_rate_matches({'interest_percent': 'not-a-number'}, 1000))
+
+    def test_payout_pending(self):
+        """Only unconfirmed transactions spending from R count as pending."""
+        repay = OTHER
+        self.assertTrue(common.payout_pending(repay, [tx('p1', 100, [(repay, 5000)], [(ACCOUNT, 5000, None)], confirmations=0)]))
+        self.assertFalse(common.payout_pending(repay, [tx('p1', 100, [(repay, 5000)], [(ACCOUNT, 5000, None)], confirmations=1)]))
+        self.assertFalse(common.payout_pending(repay, [tx('p1', 100, [(ACCOUNT, 5000)], [(repay, 5000, None)], confirmations=0)]))
+
+    def test_load_env_oserror(self):
+        """An unreadable env file is not an error."""
+        with tempfile.NamedTemporaryFile('w', delete=False) as handle:
+            handle.write('A=1\n')
+            path = handle.name
+        try:
+            with mock.patch('builtins.open', side_effect=OSError('boom')):
+                self.assertFalse(common.load_env(path))
+        finally:
+            os.unlink(path)
+
+
+class TestCommonNetworkErrors(unittest.TestCase):
+    """Explorer fallback behaviour in _query and run_payout."""
+
+    def test_query_skips_mismatched_network(self):
+        """Explorers on the wrong network are skipped."""
+        with mock.patch.object(common, '_desired_testnet', return_value=True), \
+             mock.patch('data.data.get_explorers', return_value=['mainnet']), \
+             mock.patch('data.data.get_explorer_config', return_value={'testnet': False}):
+            result = common._query('get_utxos', 'addr', 1)
+        self.assertEqual(result, {'error': 'Failed to retrieve data from all explorers'})
+
+    def test_query_skips_notimplemented(self):
+        """An explorer that raises NotImplementedError is skipped."""
+        api = mock.MagicMock()
+        api.get_utxos.return_value = {'utxos': []}
+        with mock.patch.object(common, '_desired_testnet', return_value=True), \
+             mock.patch('data.data.get_explorers', return_value=['t', 't2']), \
+             mock.patch('data.data.get_explorer_config', return_value={'testnet': True}), \
+             mock.patch('data.data.get_explorer_api', side_effect=[NotImplementedError, api]):
+            self.assertEqual(common._query('get_utxos', 'addr', 1), {'utxos': []})
+
+    def test_query_skips_none_api(self):
+        """An explorer with no API is skipped."""
+        api = mock.MagicMock()
+        api.get_utxos.return_value = {'utxos': []}
+        with mock.patch.object(common, '_desired_testnet', return_value=True), \
+             mock.patch('data.data.get_explorers', return_value=['t', 't2']), \
+             mock.patch('data.data.get_explorer_config', return_value={'testnet': True}), \
+             mock.patch('data.data.get_explorer_api', side_effect=[None, api]):
+            self.assertEqual(common._query('get_utxos', 'addr', 1), {'utxos': []})
+
+    def test_query_error_sets_last_error(self):
+        """An explorer error becomes the returned error message."""
+        bad_api = mock.MagicMock()
+        bad_api.get_utxos.return_value = {'error': 'boom'}
+        with mock.patch.object(common, '_desired_testnet', return_value=True), \
+             mock.patch('data.data.get_explorers', return_value=['t']), \
+             mock.patch('data.data.get_explorer_config', return_value={'testnet': True}), \
+             mock.patch('data.data.get_explorer_api', return_value=bad_api):
+            self.assertEqual(common._query('get_utxos', 'addr', 1), {'error': 't: boom'})
+
+
+class TestRunPayoutBranches(unittest.TestCase):
+    """Early-return branches of the shared payout routine."""
+
+    def test_no_repayment_address(self):
+        """Missing repayment address is an error."""
+        with mock.patch.object(common, 'repayment_address_for', return_value=None):
+            result = common.run_payout('bc1qloan', mock.MagicMock(), mock.MagicMock(), mock.MagicMock(), ACTION_TYPES)
+        self.assertEqual(result, {'status': 'error', 'reason': 'no repayment address for this loan'})
+
+    def test_no_repayment_transactions(self):
+        """An unreadable repayment address defers the payout."""
+        with mock.patch.object(common, 'repayment_address_for', return_value=OTHER):
+            result = common.run_payout('bc1qloan', lambda a: {'error': 'x'}, mock.MagicMock(), mock.MagicMock(), ACTION_TYPES)
+        self.assertEqual(result, {'status': 'deferred', 'reason': 'unable to read the repayment address'})
+
+    def test_payout_pending(self):
+        """A pending payout defers this run."""
+        with mock.patch.object(common, 'repayment_address_for', return_value=OTHER), \
+             mock.patch.object(common, 'payout_pending', return_value=True):
+            result = common.run_payout('bc1qloan', lambda a: {'transactions': []}, mock.MagicMock(), mock.MagicMock(), ACTION_TYPES)
+        self.assertEqual(result, {'status': 'deferred', 'reason': 'unconfirmed payout in flight'})
+
+    def test_no_funds(self):
+        """No confirmed funds at R defers the payout."""
+        with mock.patch.object(common, 'repayment_address_for', return_value=OTHER), \
+             mock.patch.object(common, 'payout_pending', return_value=False):
+            result = common.run_payout('bc1qloan', lambda a: {'transactions': []}, lambda a, c: {'utxos': []}, mock.MagicMock(), ACTION_TYPES)
+        self.assertEqual(result, {'status': 'deferred', 'reason': 'no confirmed funds at the repayment address'})
+
+    def test_no_announcement(self):
+        """A history without an announcement is an error."""
+        def transactions_fn(address):
+            return {'transactions': [tx('t', 100, [(OTHER, 5000)], [(OTHER, 5000, None)], confirmations=5)]}
+        with mock.patch.object(common, 'repayment_address_for', return_value=OTHER), \
+             mock.patch.object(common, 'payout_pending', return_value=False):
+            result = common.run_payout('bc1qloan', transactions_fn, lambda a, c: {'utxos': [{'value': 1000}]}, mock.MagicMock(), ACTION_TYPES)
+        self.assertEqual(result, {'status': 'error', 'reason': 'no loan announcement found for this address'})
+
+    def test_no_lenders(self):
+        """An announced but unfunded loan defers the payout."""
+        loan_txs = [tx('announce', 101, [(ACCOUNT, 10000)], [(ACCOUNT, 7151, 'TMB1|01000|Qm1')], confirmations=9)]
+
+        def transactions_fn(address):
+            return {'transactions': loan_txs if address == ACCOUNT else []}
+        with mock.patch.object(common, 'repayment_address_for', return_value=OTHER), \
+             mock.patch.object(common, 'payout_pending', return_value=False):
+            result = common.run_payout(ACCOUNT, transactions_fn, lambda a, c: {'utxos': [{'value': 1000}]}, mock.MagicMock(), ACTION_TYPES)
+        self.assertEqual(result, {'status': 'deferred', 'reason': 'no lenders to pay'})
+
+    def test_no_wallet_index(self):
+        """A loan record without a bip44_index is an error."""
+        def transactions_fn(address):
+            return {'transactions': _loan_transactions() if address == ACCOUNT else []}
+        with mock.patch.object(common, 'repayment_address_for', return_value=OTHER), \
+             mock.patch.object(common, 'payout_pending', return_value=False), \
+             mock.patch.object(common, 'load_loan_record', return_value=None):
+            result = common.run_payout(ACCOUNT, transactions_fn, lambda a, c: {'utxos': [{'value': 1000}]}, mock.MagicMock(), ACTION_TYPES)
+        self.assertEqual(result, {'status': 'error', 'reason': 'no wallet index for this loan address'})
+
+    def test_action_fails(self):
+        """A failed distribution action is an error."""
+        def transactions_fn(address):
+            return {'transactions': _loan_transactions() if address == ACCOUNT else []}
+        action = mock.MagicMock()
+        action.run.return_value = False
+        action.txid = None
+        with mock.patch.object(common, 'repayment_address_for', return_value=OTHER), \
+             mock.patch.object(common, 'payout_pending', return_value=False), \
+             mock.patch.object(common, 'load_loan_record', return_value={'bip44_index': 1000}):
+            result = common.run_payout(ACCOUNT, transactions_fn, lambda a, c: {'utxos': [{'value': 1000}]}, lambda action_id, action_type: action, ACTION_TYPES)
+        self.assertEqual(result, {'status': 'error', 'reason': 'distribution transaction failed'})
+
+
+class TestSetupScript(unittest.TestCase):
+    """setup_trustmebro.py registers triggers at import time; mock the helpers."""
+
+    def test_registers_five_triggers(self):
+        """Importing the setup script registers exactly five triggers."""
+        fake = types.ModuleType('helpers.setupscripthelpers')
+        fake.clean_up_triggers = mock.MagicMock()
+        fake.spellbook_call = mock.MagicMock(return_value=None)
+
+        real = sys.modules.get('helpers.setupscripthelpers')
+        sys.modules['helpers.setupscripthelpers'] = fake
+        try:
+            importlib.import_module('apps.TrustMeBro.setup_trustmebro')
+        finally:
+            if real is None:
+                sys.modules.pop('helpers.setupscripthelpers', None)
+            else:
+                sys.modules['helpers.setupscripthelpers'] = real
+
+        fake.clean_up_triggers.assert_called_once()
+        trigger_ids = fake.clean_up_triggers.call_args[1]['trigger_ids']
+        self.assertEqual(trigger_ids, ['TrustMeBroApp', 'TrustMeBroBorrower', 'TrustMeBroStatus', 'TrustMeBroCreate', 'TrustMeBroRepayManual'])
+        self.assertEqual(fake.spellbook_call.call_count, 5)
+        for call in fake.spellbook_call.call_args_list:
+            self.assertEqual(call.args[0], 'save_trigger')
+
+
 if __name__ == '__main__':
     unittest.main()
