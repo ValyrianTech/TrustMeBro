@@ -228,7 +228,12 @@ def build_hosted_list():
 
 
 def _repayment_history(repayment_address):
-    """List confirmed payments into a loan's repayment address."""
+    """List confirmed payments into a loan's repayment address.
+
+    Only genuine inflows count: a payout spends FROM R (and returns change
+    back to R), so transactions that spend from R are skipped to avoid
+    double-counting the payout's change as a fresh repayment.
+    """
     response = common.transactions(address=repayment_address)
     if 'transactions' not in response:
         return []
@@ -237,6 +242,13 @@ def _repayment_history(repayment_address):
     for tx in response['transactions']:
         if (tx.get('confirmations') or 0) < common.MIN_CONFIRMATIONS:
             continue
+
+        spends_from_r = any(
+            tx_input.get('address') == repayment_address
+            for tx_input in tx.get('inputs', [])
+        )
+        if spends_from_r:
+            continue  # a payout (and its change back to R), not a new repayment
 
         value = 0
         for output in tx.get('outputs', []):

@@ -19,6 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `amount = min(available, total_outstanding)` change was reverted because a
   specific amount equal to the full available balance produces a zero/negative
   change output that cannot absorb the fee and aborts the payout.
+- **Repayment history no longer double-counts payout change.** A payout spends
+  *from* the repayment address `R` and returns change back to `R`, which the
+  history was previously counting as a fresh repayment.
+  `TrustMeBroStatus._repayment_history` now skips any transaction whose inputs
+  spend from `R`, so only genuine inflows into `R` appear in the repayment
+  history.
 
 ### Added
 

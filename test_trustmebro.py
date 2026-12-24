@@ -1208,6 +1208,23 @@ class TestStatusBuilders(unittest.TestCase):
         self.assertEqual(history[0]['txid'], 'good')
         self.assertEqual(history[0]['value'], 3000)
 
+    def test_repayment_history_excludes_payout_change(self):
+        """A payout (which spends from R and returns change to R) is skipped.
+
+        The borrower's deposit into R is a genuine inflow; the payout's change
+        back to R must not be double-counted as a second repayment.
+        """
+        repay = OTHER
+        txs = [
+            tx('deposit', 101, [(ACCOUNT, 5000)], [(repay, 5000, None)], confirmations=5),
+            tx('payout', 102, [(repay, 5000)], [(ACCOUNT, 4000, None), (repay, 1000, None)], confirmations=4),
+        ]
+        with mock.patch.object(common, 'transactions', return_value={'transactions': txs}):
+            history = status_mod._repayment_history(repay)
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]['txid'], 'deposit')
+        self.assertEqual(history[0]['value'], 5000)
+
     def test_repayment_history_no_transactions(self):
         """A failed fetch yields an empty history."""
         with mock.patch.object(common, 'transactions', return_value={'error': 'boom'}):
