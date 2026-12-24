@@ -23,11 +23,13 @@ the borrower controls `A`'s key at announcement time.
 2. **Lend.** Anyone sends BTC to `A`. The total received is the principal.
 
 3. **Repay.** The borrower sends BTC (full, partial, any time) to the loan's
-**repayment address** `R`, shown on the loan's page. The app automatically
-distributes whatever arrives at `R` back to the lenders, paying down what each
-is still owed (their contribution plus interest, minus anything already paid).
-A lender who has already been repaid in full is not paid again, and any excess
-beyond what is still owed stays at `R`.
+   **repayment address** `R`, shown on the loan's page. The app automatically
+   distributes whatever arrives at `R` back to the lenders, paying down what each
+   is still owed (their contribution plus interest, minus anything already paid).
+   A lender who has already been repaid in full is not paid again, and any excess
+   beyond what is still owed stays at `R`. A partial repayment distributes
+   whatever has arrived at `R`, up to the total still outstanding
+   (`min(available, outstanding)`); it never pays out more than what is owed.
 
 4. **Observe.** Anyone can paste `A` into any instance of the app and see the
 terms, the funding, the repayment progress and timeline. Read-only.
@@ -120,6 +122,8 @@ one thing on chain and another in prose.
 | `TrustMeBroCommon.py` | shared encoding, chain analysis, payout, persistence |
 | `static/` | `index.html`, `app.js`, `borrower.html`, `borrower.js`, `style.css` |
 | `test_trustmebro.py` | tests for encoding, discovery, funding, maths, deadlines, pages, imports |
+| `conftest.py` | pytest config that puts the installed Spellbook root on `sys.path` for tests |
+| `mypy.ini` | mypy config (`ignore_missing_imports = True`) |
 
 ### Two pages, two roles
 
@@ -147,6 +151,16 @@ Then open `/html/TrustMeBroApp`. To create a loan:
 3. `POST` `{"action": "announce", "bip44_index": ..., "interest_percent": 10.0, "cid": "..."}` —
    builds and broadcasts the announcement, creates the repayment trigger, and
    returns the `repayment_address` to display.
+
+
+## Running the tests
+
+The suite is `test_trustmebro.py`, a `unittest` suite run under pytest.
+`conftest.py` at the repo root locates the installed Valyrian Spellbook root
+(whose `apps/TrustMeBro` symlinks to this checkout) and puts it on `sys.path`,
+so the tests can be run directly from a checkout:
+
+    python -m pytest test_trustmebro.py
 
 
 ## The honest pitch
