@@ -15,7 +15,7 @@ import json
 import os
 import re
 import time
-from datetime import UTC
+from datetime import timezone
 
 from helpers.configurationhelpers import get_app_data_dir
 from helpers.loghelpers import LOG
@@ -246,7 +246,7 @@ def parse_deadline_utc(value):
         return None
 
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
+        parsed = parsed.replace(tzinfo=timezone.utc)
 
     return int(parsed.timestamp())
 
