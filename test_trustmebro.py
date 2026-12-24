@@ -207,13 +207,60 @@ class TestRunPayout(unittest.TestCase):
             )
 
         self.assertEqual(result['status'], 'paid')
-        # 227351 principal + 10% interest = 250086 owed; nothing paid yet
+        # 227351 principal + 10% interest = 250086 owed; only 100000 available,
+        # so the payout is under-funded and sends just the available funds
         self.assertEqual(action.distribution, {lender: 250086})
-        self.assertEqual(action.amount, 0)
+        self.assertEqual(action.amount, 100000)
         self.assertEqual(action.transaction_type, TransactionType.SEND2MANY)
         self.assertEqual(action.wallet_type, 'BIP44')
         self.assertEqual(action.bip44_account, 0)
         self.assertEqual(action.bip44_index, 1000 + common.REPAYMENT_INDEX_OFFSET)
+
+    def test_exact_equality_amount(self):
+        """When available equals outstanding, the full amount is paid with nothing left."""
+        from unittest import mock
+
+        from action.actiontype import ActionType
+        from action.sendtransactionaction import TransactionType
+
+        loan = 'bc1qloan'
+        repay = 'bc1qrepay'
+        lender = 'bc1qlender'
+        borrower = 'bc1qborrower'
+
+        loan_txs = [
+            tx('seed', 100, [(borrower, 10000)], [(loan, 10000, None)], confirmations=10),
+            tx('announce', 101, [(loan, 10000)], [(loan, 7151, 'TMB1|01000|Qm1')], confirmations=9),
+            tx('lender', 102, [(lender, 100000)], [(loan, 100000, None)], confirmations=8),
+        ]
+
+        def transactions_fn(address):
+            """Return canned transactions for the requested address."""
+            return {'transactions': loan_txs if address == loan else []}
+
+        def utxos_fn(address, confirmations):
+            """Return canned UTXOs for the requested address."""
+            return {'utxos': [{'value': 110000}]}
+
+        action = mock.MagicMock()
+        action.txid = 'payouttxid'
+        action.run.return_value = True
+
+        with mock.patch.object(common, 'repayment_address_for', return_value=repay), \
+             mock.patch.object(common, 'payout_pending', return_value=False), \
+             mock.patch.object(common, 'load_loan_record', return_value={'bip44_index': 1000}):
+            result = common.run_payout(
+                loan_address=loan,
+                transactions_fn=transactions_fn,
+                utxos_fn=utxos_fn,
+                get_action_fn=lambda action_id, action_type: action,
+                action_types=(ActionType.SENDTRANSACTION, TransactionType.SEND2MANY),
+            )
+
+        self.assertEqual(result['status'], 'paid')
+        # 100000 principal + 10% interest = 110000 owed; available is exactly 110000
+        self.assertEqual(action.distribution, {lender: 110000})
+        self.assertEqual(action.amount, 110000)
 
     def test_caps_at_outstanding_and_returns_change(self):
         """The payout is capped at outstanding and excess is returned as change."""

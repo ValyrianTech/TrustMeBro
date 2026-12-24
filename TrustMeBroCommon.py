@@ -666,7 +666,7 @@ def run_payout(loan_address, transactions_fn, utxos_fn, get_action_fn, action_ty
         return {'status': 'settled', 'reason': 'all lenders are fully repaid'}
 
     available = sum(int(utxo.get('value') or 0) for utxo in spendable)
-    amount = 0 if available <= total_outstanding else total_outstanding
+    amount = min(available, total_outstanding)
 
     record = load_loan_record(loan_address)
     if record is None or not isinstance(record.get('bip44_index'), int):
