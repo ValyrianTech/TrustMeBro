@@ -25,6 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `TrustMeBroStatus._repayment_history` now skips any transaction whose inputs
   spend from `R`, so only genuine inflows into `R` appear in the repayment
   history.
+- **Payouts are serialised per loan to prevent double-payment.**
+  `TrustMeBroCommon.run_payout` now holds a per-loan cross-process advisory
+  `flock` (via a new `loan_lock` context manager) around the entire
+  read-compute-broadcast sequence, so the automatic `Received` repayment
+  trigger and the manual repay HTTP endpoint cannot both pass the
+  `payout_pending` check and pay lenders twice. The lock file is deliberately
+  never deleted, to avoid the classic lockfile replacement race.
 
 ### Added
 
@@ -41,6 +48,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `target-version = "py310"` config, so ruff no longer suggests the Python
   3.11-only `datetime.UTC` alias (UP017) on code that must stay compatible with
   Python 3.10.
+- **Payout lock coverage.** The test suite gained a `TestLoanLock` class
+  (covering lock file creation/reacquisition and lock release on exception)
+  plus a test that the lock is held across the broadcast.
 
 ### Changed
 

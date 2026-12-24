@@ -30,7 +30,8 @@ the borrower controls `A`'s key at announcement time.
    beyond what is still owed stays at `R`. A partial repayment sends all
    available funds when they are at or below what is owed, otherwise it sends
    exactly the total still outstanding and the excess stays at `R` as change;
-   it never pays out more than what is owed.
+   it never pays out more than what is owed. Automatic and manual payouts are
+   serialised per loan, so a loan cannot be paid out twice concurrently.
 
 4. **Observe.** Anyone can paste `A` into any instance of the app and see the
 terms, the funding, the repayment progress and timeline. Read-only.
