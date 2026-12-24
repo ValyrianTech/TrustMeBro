@@ -41,9 +41,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Lint/style cleanup:** ruff auto-fixes applied; legacy `%` formatting
   converted to f-strings and `str.format`; `str.removeprefix('/ipfs/')` replaces
   a manual slice; and the `# -*- coding: utf-8 -*-` file headers were removed.
-- **`TrustMeBroStatus._loan_document`** now raises
-  `TypeError('document is not a dict')` instead of `ValueError` when an IPFS
-  document is not a dict.
 - **`TrustMeBroCreate`** deadline validation was simplified (nested
   `deadline_utc` check flattened), and the repayment trigger id is now the
   f-string `TrustMeBroRepay_{index}` (cosmetic only; no behaviour change).

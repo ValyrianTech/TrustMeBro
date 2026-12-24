@@ -258,7 +258,7 @@ def _loan_document(cid):
     """Fetch a loan document from IPFS, falling back to the local cache.
 
     Returns a (document, status) tuple where status is one of 'fresh',
-    'cached', 'stale-cache', 'unavailable' or 'invalid'.
+    'cached', 'stale-cache' or 'unavailable'.
     """
     document, age = common.cached_document(cid)
     if document is not None and age is not None and age < common.DOCUMENT_TTL:
@@ -267,10 +267,10 @@ def _loan_document(cid):
     from helpers.ipfshelpers import get_json
     try:
         fetched = get_json(cid=cid)
-        if not isinstance(fetched, dict):
-            raise TypeError('document is not a dict')
-        common.cache_document(cid=cid, document=fetched)
-        return fetched, 'fresh'
+        if isinstance(fetched, dict):
+            common.cache_document(cid=cid, document=fetched)
+            return fetched, 'fresh'
+        LOG.error(f'Unable to fetch IPFS document {cid}: document is not a dict')
     except Exception as ex:  # noqa: BLE001 - IPFS failure modes are many
         LOG.error(f'Unable to fetch IPFS document {cid}: {ex}')
 
