@@ -1601,21 +1601,31 @@ class TestRunPayoutBranches(unittest.TestCase):
 class TestSetupScript(unittest.TestCase):
     """setup_trustmebro.py registers triggers at import time; mock the helpers."""
 
-    def test_registers_five_triggers(self):
-        """Importing the setup script registers exactly five triggers."""
+    def _register_and_assert(self, prior_helpers_module):
+        """Run the setup script against a fake helper module and assert.
+
+        ``prior_helpers_module`` is the object already present at
+        ``sys.modules['helpers.setupscripthelpers']`` before the fake is
+        installed (``None`` when absent).
+        """
         fake = types.ModuleType('helpers.setupscripthelpers')
         fake.clean_up_triggers = mock.MagicMock()
         fake.spellbook_call = mock.MagicMock(return_value=None)
 
-        real = sys.modules.get('helpers.setupscripthelpers')
+        if prior_helpers_module is None:
+            sys.modules.pop('helpers.setupscripthelpers', None)
+        else:
+            sys.modules['helpers.setupscripthelpers'] = prior_helpers_module
         sys.modules['helpers.setupscripthelpers'] = fake
         try:
+            # Drop any cached setup module so the registration code re-runs.
+            sys.modules.pop('apps.TrustMeBro.setup_trustmebro', None)
             importlib.import_module('apps.TrustMeBro.setup_trustmebro')
         finally:
-            if real is None:
+            if prior_helpers_module is None:
                 sys.modules.pop('helpers.setupscripthelpers', None)
             else:
-                sys.modules['helpers.setupscripthelpers'] = real
+                sys.modules['helpers.setupscripthelpers'] = prior_helpers_module
 
         fake.clean_up_triggers.assert_called_once()
         trigger_ids = fake.clean_up_triggers.call_args[1]['trigger_ids']
@@ -1624,6 +1634,21 @@ class TestSetupScript(unittest.TestCase):
         for call in fake.spellbook_call.call_args_list:
             self.assertEqual(call.args[0], 'save_trigger')
 
+    def test_registers_five_triggers(self):
+        """Importing the setup script registers exactly five triggers."""
+        sentinel = types.ModuleType('helpers.setupscripthelpers.sentinel')
+
+        self.addCleanup(sys.modules.pop, 'helpers.setupscripthelpers', None)
+        self.addCleanup(sys.modules.pop, 'apps.TrustMeBro.setup_trustmebro', None)
+
+        with self.subTest(case='helpers absent'):
+            self._register_and_assert(None)
+            self.assertNotIn('helpers.setupscripthelpers', sys.modules)
+
+        with self.subTest(case='helpers present'):
+            self._register_and_assert(sentinel)
+            self.assertIs(sys.modules['helpers.setupscripthelpers'], sentinel)
+
 
 if __name__ == '__main__':
-    unittest.main()
+    unittest.main()  # pragma: no cover  # __main__ entry point; never run under pytest/unittest discovery
