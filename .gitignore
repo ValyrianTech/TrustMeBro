@@ -29,3 +29,4 @@ ENV/
 
 # pycharm
 .idea
+.SWE/
