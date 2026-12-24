@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Read-only loan status endpoint for the Trust Me Bro Protocol.
 
 Accepts a loan address (query string or JSON body), reconstructs the loan

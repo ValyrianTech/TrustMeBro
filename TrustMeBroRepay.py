@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Distribute a repayment proportionally to a loan's lenders.
 
 Fired automatically by the Received trigger on a loan's repayment address R.

@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Serve the Trust Me Bro borrower page.
 
 The borrower page is for the person running this instance: it can create loans

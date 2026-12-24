@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Shared helpers for the Trust Me Bro Protocol app.
 
 A loan is a BTC-denominated promise, recorded on chain:
@@ -16,6 +15,7 @@ import json
 import os
 import re
 import time
+from datetime import UTC
 
 from helpers.configurationhelpers import get_app_data_dir
 from helpers.loghelpers import LOG
@@ -172,8 +172,7 @@ def normalise_cid(cid):
         return None
 
     bare = cid.strip()
-    if bare.startswith('/ipfs/'):
-        bare = bare[len('/ipfs/'):]
+    bare = bare.removeprefix('/ipfs/')
 
     if not bare or not re.match(r'^[A-Za-z0-9]+$', bare):
         return None
@@ -235,7 +234,7 @@ def parse_deadline_utc(value):
     if not isinstance(value, str) or not value.strip():
         return None
 
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     text = value.strip()
     if text.endswith('Z'):
@@ -247,7 +246,7 @@ def parse_deadline_utc(value):
         return None
 
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
+        parsed = parsed.replace(tzinfo=UTC)
 
     return int(parsed.timestamp())
 

@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Explicit repay endpoint for the Trust Me Bro Protocol.
 
 POST {address} to trigger the payout for a loan hosted on this instance. This

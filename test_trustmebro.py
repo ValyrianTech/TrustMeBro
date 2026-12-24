@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Tests for the Trust Me Bro Protocol read path.
 
 These use synthetic transaction dicts shaped exactly like the ones returned
@@ -153,6 +152,7 @@ class TestRunPayout(unittest.TestCase):
 
     def test_distribution_excludes_seed(self):
         from unittest import mock
+
         from action.actiontype import ActionType
         from action.sendtransactionaction import TransactionType
 
@@ -199,6 +199,7 @@ class TestRunPayout(unittest.TestCase):
 
     def test_caps_at_outstanding_and_returns_change(self):
         from unittest import mock
+
         from action.actiontype import ActionType
         from action.sendtransactionaction import TransactionType
 
@@ -250,6 +251,7 @@ class TestRunPayout(unittest.TestCase):
 
     def test_settled_when_all_lenders_paid(self):
         from unittest import mock
+
         from action.actiontype import ActionType
         from action.sendtransactionaction import TransactionType
 
@@ -477,6 +479,7 @@ class TestStatusQr(unittest.TestCase):
 
     def _status(self, include_qr=True):
         from unittest import mock
+
         import apps.TrustMeBro.TrustMeBroStatus as status_module
         transactions = [
             tx('tx1', 100, [(ACCOUNT, 5000)], [(ACCOUNT, 3000, None)], confirmations=10),
@@ -501,6 +504,7 @@ class TestHostedListQr(unittest.TestCase):
 
     def _list(self, repayment_address):
         from unittest import mock
+
         import apps.TrustMeBro.TrustMeBroStatus as status_module
         records = [{
             'address': ACCOUNT,
@@ -619,10 +623,10 @@ class TestImports(unittest.TestCase):
                 importlib.import_module('apps.TrustMeBro.' + module)
 
     def test_script_classes_match_filenames(self):
-        from apps.TrustMeBro.TrustMeBroStatus import TrustMeBroStatus
         from apps.TrustMeBro.TrustMeBroApp import TrustMeBroApp
         from apps.TrustMeBro.TrustMeBroCreate import TrustMeBroCreate
         from apps.TrustMeBro.TrustMeBroRepay import TrustMeBroRepay
+        from apps.TrustMeBro.TrustMeBroStatus import TrustMeBroStatus
         for cls in (TrustMeBroStatus, TrustMeBroApp, TrustMeBroCreate, TrustMeBroRepay):
             self.assertTrue(cls.__name__.startswith('TrustMeBro'))
 

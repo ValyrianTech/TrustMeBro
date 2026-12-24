@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Create a Trust Me Bro loan announcement.
 
 Two-step by design (simpler, and the key-control proof is real):

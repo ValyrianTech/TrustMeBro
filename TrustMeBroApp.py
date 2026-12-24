@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Serve the Trust Me Bro Protocol single-page app.
 
 The page is assembled from the files in ./static and returned as one HTML

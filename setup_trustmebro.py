@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Idempotent setup for the Trust Me Bro Protocol app.
 
 Creates the HTTP triggers that serve the app:
@@ -15,7 +14,6 @@ TrustMeBroCreate.py, one per loan.
 import os
 
 from helpers.setupscripthelpers import clean_up_triggers, spellbook_call
-
 
 ##########################################################################################################
 # Trust Me Bro Protocol triggers
