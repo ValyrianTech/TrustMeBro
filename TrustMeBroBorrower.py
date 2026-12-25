@@ -64,11 +64,12 @@ def render_page(remote_addr=None, bootstrap=None):
     css = _read('style.css')
     js = _read('borrower.js')
 
-    token = os.environ.get(common.API_TOKEN_ENV)
-    if token and common.page_token_allowed(remote_addr=remote_addr, bootstrap=bootstrap):
-        html = html.replace('</head>', f'<meta name="tmb-token" content="{escape(token, quote=True)}">\n</head>')
-    elif token:
-        LOG.info('API token withheld: request is not a local or authorised bootstrap origin')
+    if common.api_token_configured():
+        token = os.environ.get(common.API_TOKEN_ENV)
+        if common.page_token_allowed(remote_addr=remote_addr, bootstrap=bootstrap):
+            html = html.replace('</head>', f'<meta name="tmb-token" content="{escape(token, quote=True)}">\n</head>')
+        else:
+            LOG.info('API token withheld: request is not a local or authorised bootstrap origin')
 
     html = html.replace('<link rel="stylesheet" href="style.css">', f'<style>\n{css}\n</style>')
     html = html.replace('<script src="borrower.js"></script>', f'<script>\n{js}\n</script>')
