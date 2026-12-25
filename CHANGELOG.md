@@ -17,6 +17,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.env`). A request without a matching token is rejected with `Unauthorized`.
   The borrower page injects the configured token into itself so the operator
   flow keeps working.
+- **Borrower page no longer leaks the write token to arbitrary visitors.** The
+  borrower page is served by the same unauthenticated GET trigger as the
+  read-only inspector, so injecting the shared `TRUSTMEBRO_API_TOKEN` into it
+  would hand the secret to anyone who can reach the page. The token is now
+  injected only for loopback origins (`127.0.0.1`, `::1`, or `localhost`) or
+  when the optional `TRUSTMEBRO_TOKEN_BOOTSTRAP` secret is presented as a
+  `token` query parameter; every other visitor gets the page without the token.
+  The threat model is documented in the module and in the README.
 
 ### Fixed
 

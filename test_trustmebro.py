@@ -1634,12 +1634,12 @@ class TestPageReadMissing(unittest.TestCase):
 
 
 class TestBorrowerAuth(unittest.TestCase):
-    """The borrower page exposes the configured token to its script."""
+    """The borrower page exposes the configured token only to trusted origins."""
 
     def test_render_injects_token_meta(self):
-        """A configured token is injected as a meta tag."""
+        """A configured token is injected as a meta tag for a loopback request."""
         with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'sekret'}):
-            page = borrower_mod.render_page()
+            page = borrower_mod.render_page(remote_addr='127.0.0.1')
         self.assertIn('<meta name="tmb-token" content="sekret">', page)
 
     def test_render_no_token_meta_when_unset(self):
@@ -1651,9 +1651,58 @@ class TestBorrowerAuth(unittest.TestCase):
     def test_render_escapes_token(self):
         """The token is HTML-escaped in the meta tag."""
         with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'a"b<c>d&e'}):
-            page = borrower_mod.render_page()
+            page = borrower_mod.render_page(remote_addr='127.0.0.1')
         self.assertIn('content="a&quot;b&lt;c&gt;d&amp;e"', page)
         self.assertNotIn('content="a"b<c>d&e"', page)
+
+    def test_render_withholds_token_for_remote_request(self):
+        """A remote origin does not receive the token in the page."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'sekret'}):
+            page = borrower_mod.render_page(remote_addr='203.0.113.5')
+        self.assertNotIn('<meta name="tmb-token"', page)
+
+    def test_render_withholds_token_when_origin_unknown(self):
+        """An undeterminable origin does not receive the token (fails closed)."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'sekret'}):
+            page = borrower_mod.render_page()
+        self.assertNotIn('<meta name="tmb-token"', page)
+
+    def test_render_injects_token_for_bootstrap(self):
+        """A matching bootstrap secret exposes the token to a remote origin."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'sekret',
+                                          'TRUSTMEBRO_TOKEN_BOOTSTRAP': 'boot'}):
+            page = borrower_mod.render_page(remote_addr='203.0.113.5', bootstrap='boot')
+        self.assertIn('<meta name="tmb-token" content="sekret">', page)
+
+    def test_render_rejects_wrong_bootstrap(self):
+        """A wrong bootstrap secret does not expose the token."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'sekret',
+                                          'TRUSTMEBRO_TOKEN_BOOTSTRAP': 'boot'}):
+            page = borrower_mod.render_page(remote_addr='203.0.113.5', bootstrap='wrong')
+        self.assertNotIn('<meta name="tmb-token"', page)
+
+    def test_run_reads_request_for_injection(self):
+        """The run method reads the live request and injects the token."""
+        script = borrower_mod.TrustMeBroBorrower()
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'sekret'}), \
+             mock.patch.object(common, 'load_env') as load_env, \
+             mock.patch.object(common, 'request_remote_addr', return_value='127.0.0.1') as remote_addr, \
+             mock.patch.object(common, 'request_bootstrap_token', return_value=None) as bootstrap:
+            script.run()
+        load_env.assert_called_once()
+        remote_addr.assert_called_once()
+        bootstrap.assert_called_once()
+        self.assertIn('<meta name="tmb-token" content="sekret">', script.http_response)
+
+    def test_run_withholds_token_for_remote_request(self):
+        """The run method withholds the token for a remote origin."""
+        script = borrower_mod.TrustMeBroBorrower()
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'sekret'}), \
+             mock.patch.object(common, 'load_env'), \
+             mock.patch.object(common, 'request_remote_addr', return_value='203.0.113.5'), \
+             mock.patch.object(common, 'request_bootstrap_token', return_value=None):
+            script.run()
+        self.assertNotIn('<meta name="tmb-token"', script.http_response)
 
     def test_run_calls_load_env(self):
         """The borrower script loads the operator .env before rendering."""
@@ -1663,6 +1712,140 @@ class TestBorrowerAuth(unittest.TestCase):
             script.run()
         load_env.assert_called_once()
         self.assertEqual(script.http_response, '<html></html>')
+
+
+class TestRequestOrigin(unittest.TestCase):
+    """The request-origin helpers that gate token injection on the borrower page."""
+
+    def test_request_remote_addr_import_fails(self):
+        """Returns None when bottle cannot be imported."""
+        with mock.patch.dict(sys.modules, {'bottle': None}):
+            self.assertIsNone(common.request_remote_addr())
+
+    def test_request_remote_addr_returns_stripped(self):
+        """Reads and strips the client address from a fake bottle request."""
+        fake_bottle = types.ModuleType('bottle')
+        fake_request = mock.MagicMock()
+        fake_request.remote_addr = '  127.0.0.1  '
+        fake_bottle.request = fake_request
+        with mock.patch.dict(sys.modules, {'bottle': fake_bottle}):
+            self.assertEqual(common.request_remote_addr(), '127.0.0.1')
+
+    def test_request_remote_addr_raises(self):
+        """Returns None when reading the remote address raises."""
+
+        class RaisingRequest:
+            @property
+            def remote_addr(self):
+                raise RuntimeError('no request context')
+
+        fake_bottle = types.ModuleType('bottle')
+        fake_bottle.request = RaisingRequest()
+        with mock.patch.dict(sys.modules, {'bottle': fake_bottle}):
+            self.assertIsNone(common.request_remote_addr())
+
+    def test_request_remote_addr_non_string(self):
+        """Returns None when the remote address is not a string."""
+        fake_bottle = types.ModuleType('bottle')
+        fake_request = mock.MagicMock()
+        fake_request.remote_addr = None
+        fake_bottle.request = fake_request
+        with mock.patch.dict(sys.modules, {'bottle': fake_bottle}):
+            self.assertIsNone(common.request_remote_addr())
+
+    def test_request_is_loopback_true_values(self):
+        """Loopback IPs and localhost are recognised."""
+        for value in ('127.0.0.1', '127.5.5.5', '::1', 'localhost', 'LOCALHOST'):
+            self.assertTrue(common.request_is_loopback(value), msg=f'expected loopback: {value!r}')
+
+    def test_request_is_loopback_false_values(self):
+        """Non-loopback, empty, missing and unparseable values are rejected."""
+        for value in ('203.0.113.5', '', 'not-an-ip'):
+            self.assertFalse(common.request_is_loopback(value), msg=f'expected not loopback: {value!r}')
+        with mock.patch.object(common, 'request_remote_addr', return_value=None):
+            self.assertFalse(common.request_is_loopback(None))
+
+    def test_request_is_loopback_uses_request_remote_addr(self):
+        """Without an argument, the helper reads the live request."""
+        with mock.patch.object(common, 'request_remote_addr', return_value='127.0.0.1') as remote_addr:
+            self.assertTrue(common.request_is_loopback())
+        remote_addr.assert_called_once()
+
+    def test_request_bootstrap_token_import_fails(self):
+        """Returns None when bottle cannot be imported."""
+        with mock.patch.dict(sys.modules, {'bottle': None}):
+            self.assertIsNone(common.request_bootstrap_token())
+
+    def test_request_bootstrap_token_returns_value(self):
+        """Reads the token query param from a fake bottle request."""
+        fake_bottle = types.ModuleType('bottle')
+        fake_request = mock.MagicMock()
+        fake_request.query.get.return_value = 'boot'
+        fake_bottle.request = fake_request
+        with mock.patch.dict(sys.modules, {'bottle': fake_bottle}):
+            self.assertEqual(common.request_bootstrap_token(), 'boot')
+
+    def test_request_bootstrap_token_absent(self):
+        """Returns None when the query has no token."""
+        fake_bottle = types.ModuleType('bottle')
+        fake_request = mock.MagicMock()
+        fake_request.query.get.return_value = None
+        fake_bottle.request = fake_request
+        with mock.patch.dict(sys.modules, {'bottle': fake_bottle}):
+            self.assertIsNone(common.request_bootstrap_token())
+
+    def test_request_bootstrap_token_raises(self):
+        """Returns None when reading the query raises."""
+        fake_bottle = types.ModuleType('bottle')
+        fake_request = mock.MagicMock()
+        fake_request.query.get.side_effect = RuntimeError('no request context')
+        fake_bottle.request = fake_request
+        with mock.patch.dict(sys.modules, {'bottle': fake_bottle}):
+            self.assertIsNone(common.request_bootstrap_token())
+
+    def test_bootstrap_token_authorized_match(self):
+        """A matching bootstrap value authorizes."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_TOKEN_BOOTSTRAP': 'boot'}):
+            self.assertTrue(common.bootstrap_token_authorized('boot'))
+
+    def test_bootstrap_token_authorized_env_unset(self):
+        """An unset or empty bootstrap env var fails closed."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_TOKEN_BOOTSTRAP': ''}):
+            self.assertFalse(common.bootstrap_token_authorized('boot'))
+        with mock.patch.dict(os.environ):
+            os.environ.pop('TRUSTMEBRO_TOKEN_BOOTSTRAP', None)
+            self.assertFalse(common.bootstrap_token_authorized('boot'))
+
+    def test_bootstrap_token_authorized_no_provided(self):
+        """No provided value and no query token fails closed."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_TOKEN_BOOTSTRAP': 'boot'}), \
+             mock.patch.object(common, 'request_bootstrap_token', return_value=None):
+            self.assertFalse(common.bootstrap_token_authorized(None))
+
+    def test_bootstrap_token_authorized_mismatch(self):
+        """A mismatched bootstrap value is rejected."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_TOKEN_BOOTSTRAP': 'boot'}):
+            self.assertFalse(common.bootstrap_token_authorized('wrong'))
+
+    def test_bootstrap_token_authorized_reads_request(self):
+        """When provided is None, the request query value is used."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_TOKEN_BOOTSTRAP': 'boot'}), \
+             mock.patch.object(common, 'request_bootstrap_token', return_value='boot') as req:
+            self.assertTrue(common.bootstrap_token_authorized(None))
+        req.assert_called_once()
+
+    def test_page_token_allowed_loopback(self):
+        """A loopback remote address permits token injection."""
+        self.assertTrue(common.page_token_allowed(remote_addr='127.0.0.1'))
+
+    def test_page_token_allowed_bootstrap(self):
+        """A remote address is permitted when the bootstrap secret matches."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_TOKEN_BOOTSTRAP': 'boot'}):
+            self.assertTrue(common.page_token_allowed(remote_addr='203.0.113.5', bootstrap='boot'))
+
+    def test_page_token_allowed_neither(self):
+        """Neither a loopback origin nor a bootstrap secret denies injection."""
+        self.assertFalse(common.page_token_allowed(remote_addr='203.0.113.5'))
 
 
 class TestCommonPersistence(unittest.TestCase):

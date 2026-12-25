@@ -14,6 +14,7 @@ logic: it reads the chain, measures honour, and reports it.
 import contextlib
 import fcntl
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -50,6 +51,11 @@ ENV_FILE = '/home/wouter/spellbook_data/.env'
 # Name of the environment variable that holds the shared secret the write
 # endpoints require. See api_token_configured / api_token_authorized below.
 API_TOKEN_ENV = 'TRUSTMEBRO_API_TOKEN'
+
+# Name of the optional environment variable an operator can set to allow the
+# borrower page to expose the API token to a remote client that presents this
+# value as a ``token`` query parameter. See bootstrap_token_authorized below.
+TOKEN_BOOTSTRAP_ENV = 'TRUSTMEBRO_TOKEN_BOOTSTRAP'
 
 
 def load_env(path=ENV_FILE):
@@ -145,6 +151,109 @@ def signing_token_from_request():
         return request.headers.get('X-TrustMeBro-Token')
     except Exception:  # noqa: BLE001 - header access is best-effort; fail closed
         return None
+
+
+def request_remote_addr():
+    """Best-effort read of the client IP of the current HTTP request.
+
+    Used to decide whether the borrower page may inject the write token: the
+    page is only trusted when it is being fetched from the loopback interface.
+    Like ``signing_token_from_request`` this is defensive by design: if bottle
+    is not importable, there is no active request context, or reading
+    ``request.remote_addr`` raises, it returns None so the caller fails closed.
+
+    :return: the stripped client address string, or None if unavailable
+    """
+    try:
+        from bottle import request
+        value = request.remote_addr
+    except Exception:  # noqa: BLE001 - remote addr is best-effort; fail closed
+        return None
+    return value.strip() if isinstance(value, str) else None
+
+
+def request_is_loopback(remote_addr=None):
+    """Return True only when ``remote_addr`` is a loopback address.
+
+    Accepts the IPv4 loopback range (``127.0.0.0/8``), the IPv6 loopback
+    address ``::1``, and the hostname ``localhost``. When ``remote_addr`` is
+    None it falls back to ``request_remote_addr()``. A value that cannot be
+    parsed as an IP address is only treated as loopback if it is exactly
+    ``localhost`` (case-insensitive). An empty or missing address is never
+    loopback, so an undeterminable client IP fails closed.
+
+    :param remote_addr: the client address string, or None to read the request
+    :return: True only for a loopback address
+    """
+    value = remote_addr if remote_addr is not None else request_remote_addr()
+    if not isinstance(value, str):
+        return False
+    value = value.strip()
+    if not value:
+        return False
+    try:
+        return ipaddress.ip_address(value).is_loopback
+    except ValueError:
+        return value.lower() == 'localhost'
+
+
+def request_bootstrap_token():
+    """Best-effort read of the ``token`` query parameter of the current request.
+
+    The optional bootstrap capability lets an operator expose the page token to
+    a remote client via a secret URL such as ``?token=<bootstrap secret>``.
+    Like ``signing_token_from_request`` this is defensive: if bottle is not
+    importable, there is no active request, or reading the query raises, it
+    returns None so callers fail closed.
+
+    :return: the token query value, or None if unavailable
+    """
+    try:
+        from bottle import request
+        return request.query.get('token')
+    except Exception:  # noqa: BLE001 - query access is best-effort; fail closed
+        return None
+
+
+def bootstrap_token_authorized(provided=None):
+    """True when the optional bootstrap secret matches the supplied value.
+
+    This is an OPTIONAL capability check for exposing the page token to a
+    remote operator via a secret URL. When ``TRUSTMEBRO_TOKEN_BOOTSTRAP`` is
+    unset or empty, no remote bootstrap is possible and this always returns
+    False. Otherwise the supplied ``provided`` value (or, when None, the value
+    from ``request_bootstrap_token()``) must be a non-empty string that matches
+    the configured secret, compared with ``hmac.compare_digest``.
+
+    :param provided: the bootstrap value, or None to read the request query
+    :return: True only when a configured bootstrap secret matches exactly
+    """
+    expected = os.environ.get(TOKEN_BOOTSTRAP_ENV)
+    if not expected:
+        return False
+    value = provided if provided is not None else request_bootstrap_token()
+    if not isinstance(value, str) or not value:
+        return False
+    return hmac.compare_digest(value, expected)
+
+
+def page_token_allowed(remote_addr=None, bootstrap=None):
+    """The policy deciding whether the borrower page may inject the API token.
+
+    The borrower page is served by the same reachable GET trigger as the
+    read-only inspector, so injecting the shared write token into it for every
+    visitor would leak the secret. The token is therefore only exposed when
+    the request comes from the loopback interface (the operator's own machine)
+    or when the operator has configured an optional bootstrap secret and the
+    request presents it. Both checks fail closed.
+
+    :param remote_addr: the client address, or None to read the request
+    :param bootstrap: the bootstrap value, or None to read the request query
+    :return: True when the page may expose the API token
+    """
+    if request_is_loopback(remote_addr):
+        return True
+    return bootstrap_token_authorized(bootstrap)
 
 
 def _desired_testnet():
