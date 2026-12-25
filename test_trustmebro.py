@@ -1741,8 +1741,13 @@ class TestRepayManual(unittest.TestCase):
 class TestRequestContextDuringDispatch(unittest.TestCase):
     """bottle.request is bound to the WSGI context while run() executes."""
 
-    def _dispatch(self, route_path, script_factory, body_bytes):
-        """Drive a bottle app through its WSGI interface in a fresh thread."""
+    def _dispatch(self, route_path, script_factory, body_bytes, header_token='test-token'):
+        """Drive a bottle app through its WSGI interface in a fresh thread.
+
+        ``header_token`` is the value placed in the ``X-TrustMeBro-Token``
+        header. Passing ``None`` omits the header entirely, so a test can
+        exercise the missing-header path.
+        """
         import concurrent.futures
         import io
 
@@ -1754,13 +1759,14 @@ class TestRequestContextDuringDispatch(unittest.TestCase):
             'QUERY_STRING': '',
             'CONTENT_TYPE': 'application/json',
             'CONTENT_LENGTH': str(len(body_bytes)),
-            'HTTP_X_TRUSTMEBRO_TOKEN': 'test-token',
             'wsgi.input': io.BytesIO(body_bytes),
             'wsgi.errors': io.StringIO(),
             'wsgi.url_scheme': 'http',
             'SERVER_NAME': 'localhost',
             'SERVER_PORT': '80',
         }
+        if header_token is not None:
+            environ['HTTP_X_TRUSTMEBRO_TOKEN'] = header_token
 
         captured = {}
         app = bottle.Bottle()
@@ -1816,6 +1822,62 @@ class TestRequestContextDuringDispatch(unittest.TestCase):
             )
         self.assertTrue(captured['request_context_available'])
         self.assertEqual(captured['http_response'], sentinel)
+
+    def test_create_run_missing_header_is_unauthorized(self):
+        """The create endpoint rejects a request with no header token."""
+        body = json.dumps({'action': 'prepare'}).encode()
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'):
+            captured = self._dispatch(
+                '/spellbook/triggers/TrustMeBroCreate/post',
+                lambda data: create_mod.TrustMeBroCreate(json=data),
+                body,
+                header_token=None,
+            )
+        self.assertTrue(captured['request_context_available'])
+        self.assertEqual(captured['http_response'], {'error': 'Unauthorized'})
+
+    def test_create_run_wrong_header_is_unauthorized(self):
+        """The create endpoint rejects a mismatched header token."""
+        body = json.dumps({'action': 'prepare'}).encode()
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'):
+            captured = self._dispatch(
+                '/spellbook/triggers/TrustMeBroCreate/post',
+                lambda data: create_mod.TrustMeBroCreate(json=data),
+                body,
+                header_token='wrong-token',
+            )
+        self.assertTrue(captured['request_context_available'])
+        self.assertEqual(captured['http_response'], {'error': 'Unauthorized'})
+
+    def test_repay_manual_run_missing_header_is_unauthorized(self):
+        """The repay endpoint rejects a request with no header token."""
+        body = json.dumps({'address': ACCOUNT}).encode()
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'):
+            captured = self._dispatch(
+                '/spellbook/triggers/TrustMeBroRepayManual/post',
+                lambda data: repay_manual_mod.TrustMeBroRepayManual(json=data),
+                body,
+                header_token=None,
+            )
+        self.assertTrue(captured['request_context_available'])
+        self.assertEqual(captured['http_response'], {'error': 'Unauthorized'})
+
+    def test_repay_manual_run_wrong_header_is_unauthorized(self):
+        """The repay endpoint rejects a mismatched header token."""
+        body = json.dumps({'address': ACCOUNT}).encode()
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'):
+            captured = self._dispatch(
+                '/spellbook/triggers/TrustMeBroRepayManual/post',
+                lambda data: repay_manual_mod.TrustMeBroRepayManual(json=data),
+                body,
+                header_token='wrong-token',
+            )
+        self.assertTrue(captured['request_context_available'])
+        self.assertEqual(captured['http_response'], {'error': 'Unauthorized'})
 
 
 class TestPageReadMissing(unittest.TestCase):
