@@ -28,6 +28,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Loan records are persisted as soon as the announcement broadcasts.**
+  `TrustMeBroCreate` previously derived the repayment address and armed the
+  repayment trigger *before* writing the loan record, so a failure (or
+  interruption) between the broadcast and the record write left the announcement
+  permanently on chain while this instance had no loan record, no repayment
+  address mapping and no repayment trigger — lenders could never be paid. The
+  txid-carrying record is now saved immediately after a successful broadcast
+  (with `state: 'announcement_broadcast'`), and the repayment derivation,
+  address mapping and trigger arming are each guarded: a failure is logged as
+  critical for manual reconciliation, but the record is still persisted and the
+  request still succeeds. The record is finalised to `state: 'active'` when
+  repayment setup succeeds, and to `state: 'needs_reconciliation'` when it did
+  not (so partial loans remain identifiable on disk).
 - **Payout amount is sent as all available funds.** `TrustMeBroCommon.run_payout`
   now passes `amount = 0` to `SendTransactionAction` to send all available
   funds, which is what an under-funded or exactly-funded repayment needs: the

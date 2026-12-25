@@ -707,7 +707,7 @@ class TestStatusQr(unittest.TestCase):
 class TestHostedListQr(unittest.TestCase):
     """The borrower's loan list carries a QR for each repayment address."""
 
-    def _list(self, repayment_address):
+    def _list(self, repayment_address, state='active'):
         """Build the mocked hosted loan list for a given repayment address."""
         from unittest import mock
 
@@ -718,6 +718,7 @@ class TestHostedListQr(unittest.TestCase):
             'bps': 1000,
             'cid': 'QmFirst',
             'repayment_address': repayment_address,
+            'state': state,
         }]
         with mock.patch.object(common, 'hosted_loans', return_value=records), \
              mock.patch.object(status_module, 'build_status', return_value={'found': True}):
@@ -733,6 +734,50 @@ class TestHostedListQr(unittest.TestCase):
         """A hosted loan without a repayment address has no QR."""
         entry = self._list(None)['loans'][0]
         self.assertIsNone(entry['repayment_address_qr'])
+
+    def test_hosted_list_active_state(self):
+        """An 'active' record surfaces state and is not flagged for reconciliation."""
+        payload = self._list(OTHER, state='active')
+        entry = payload['loans'][0]
+        self.assertEqual(entry['state'], 'active')
+        self.assertIs(entry['needs_reconciliation'], False)
+        self.assertEqual(payload['needs_reconciliation_count'], 0)
+
+    def test_hosted_list_needs_reconciliation(self):
+        """A 'needs_reconciliation' record is flagged and counted."""
+        payload = self._list(OTHER, state='needs_reconciliation')
+        entry = payload['loans'][0]
+        self.assertEqual(entry['state'], 'needs_reconciliation')
+        self.assertIs(entry['needs_reconciliation'], True)
+        self.assertEqual(payload['needs_reconciliation_count'], 1)
+
+    def test_hosted_list_legacy_record_without_state(self):
+        """A legacy record without a 'state' key is flagged and counted."""
+        from unittest import mock
+
+        import apps.TrustMeBro.TrustMeBroStatus as status_module
+        records = [{
+            'address': ACCOUNT,
+            'created_at': 1,
+            'bps': 1000,
+            'cid': 'QmFirst',
+            'repayment_address': OTHER,
+        }]
+        with mock.patch.object(common, 'hosted_loans', return_value=records), \
+             mock.patch.object(status_module, 'build_status', return_value={'found': True}):
+            payload = status_module.build_hosted_list()
+        entry = payload['loans'][0]
+        self.assertIsNone(entry['state'])
+        self.assertIs(entry['needs_reconciliation'], True)
+        self.assertEqual(payload['needs_reconciliation_count'], 1)
+
+    def test_hosted_list_announcement_broadcast_state(self):
+        """A record at the 'announcement_broadcast' state is flagged and counted."""
+        payload = self._list(OTHER, state='announcement_broadcast')
+        entry = payload['loans'][0]
+        self.assertEqual(entry['state'], 'announcement_broadcast')
+        self.assertIs(entry['needs_reconciliation'], True)
+        self.assertEqual(payload['needs_reconciliation_count'], 1)
 
 
 class TestLoadEnv(unittest.TestCase):
@@ -1376,12 +1421,196 @@ class TestCreate(unittest.TestCase):
         self.assertEqual(script.http_response['repayment_address'], repay_addr)
         self.assertEqual(script.http_response['announcement_txid'], 'anntxid')
         save_repay.assert_called_once_with(loan_addr, repay_addr)
-        save_record.assert_called_once()
-        record = save_record.call_args[0][0]
+        self.assertEqual(save_record.call_count, 2)
+        record = save_record.call_args_list[-1][0][0]
         self.assertEqual(record['address'], loan_addr)
         self.assertEqual(record['bps'], 1000)
         self.assertEqual(record['cid'], 'QmABC')
         self.assertEqual(record['repayment_trigger_id'], 'TrustMeBroRepay_1000')
+        self.assertEqual(record['announcement_txid'], 'anntxid')
+        self.assertEqual(record['repayment_address'], repay_addr)
+        self.assertEqual(record['state'], 'active')
+
+    def test_announce_record_persisted_before_setup(self):
+        """The txid-carrying record is written before repayment setup runs."""
+        events = []
+        script = create_mod.TrustMeBroCreate(json={
+            'action': 'announce',
+            'bip44_index': 1000,
+            'interest_percent': 10.0,
+            'cid': 'QmABC',
+            'token': 'test-token',
+        })
+        action = mock.MagicMock()
+        action.txid = 'anntxid'
+        action.run.return_value = True
+
+        def fake_address(account=None, index=None):
+            return ACCOUNT if index == 1000 else OTHER
+
+        def record_save(record):
+            events.append(('record', record['announcement_txid'], record['state']))
+
+        def repay_save(account, address):
+            events.append(('repayment', account))
+
+        def arm(loan_address, repayment_address, index):
+            events.append(('arm', loan_address))
+
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'), \
+             mock.patch.object(create_mod, 'get_address_from_wallet', side_effect=fake_address), \
+             mock.patch.object(common, 'load_loan_record', return_value=None), \
+             mock.patch.object(common, 'utxos', return_value={'utxos': [{'value': 10000}]}), \
+             mock.patch.object(create_mod, 'get_action', return_value=action), \
+             mock.patch.object(common, 'save_loan_record', side_effect=record_save), \
+             mock.patch.object(common, 'save_repayment_address', side_effect=repay_save), \
+             mock.patch.object(script, '_arm_repayment', side_effect=arm), \
+             mock.patch.object(common, 'make_qr_data_uri', return_value='data:image/png;base64,xxx'):
+            script.run()
+
+        self.assertEqual(events, [
+            ('record', 'anntxid', 'announcement_broadcast'),
+            ('repayment', ACCOUNT),
+            ('arm', ACCOUNT),
+            ('record', 'anntxid', 'active'),
+        ])
+
+    def test_announce_save_repayment_address_fails(self):
+        """A repayment-mapping failure still persists the txid and returns success."""
+        script = create_mod.TrustMeBroCreate(json={
+            'action': 'announce',
+            'bip44_index': 1000,
+            'interest_percent': 10.0,
+            'cid': 'QmABC',
+            'token': 'test-token',
+        })
+        action = mock.MagicMock()
+        action.txid = 'anntxid'
+        action.run.return_value = True
+
+        def fake_address(account=None, index=None):
+            return ACCOUNT if index == 1000 else OTHER
+
+        saved_states = []
+
+        def record_state(record):
+            saved_states.append(record['state'])
+
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'), \
+             mock.patch.object(create_mod, 'get_address_from_wallet', side_effect=fake_address), \
+             mock.patch.object(common, 'load_loan_record', return_value=None), \
+             mock.patch.object(common, 'utxos', return_value={'utxos': [{'value': 10000}]}), \
+             mock.patch.object(create_mod, 'get_action', return_value=action), \
+             mock.patch.object(common, 'save_repayment_address', side_effect=Exception('boom')), \
+             mock.patch.object(common, 'save_loan_record', side_effect=record_state) as save_record, \
+             mock.patch.object(script, '_arm_repayment') as arm, \
+             mock.patch.object(common, 'make_qr_data_uri', return_value='data:image/png;base64,xxx'), \
+             mock.patch.object(create_mod, 'LOG') as log:
+            script.run()
+
+        self.assertEqual(script.http_response['action'], 'announce')
+        self.assertEqual(script.http_response['announcement_txid'], 'anntxid')
+        self.assertTrue(any(r['announcement_txid'] == 'anntxid'
+                            for r in (call[0][0] for call in save_record.call_args_list)))
+        arm.assert_not_called()
+        self.assertEqual(save_record.call_args_list[-1][0][0]['state'], 'needs_reconciliation')
+        self.assertEqual(saved_states, ['announcement_broadcast', 'needs_reconciliation'])
+        log.critical.assert_called()
+        self.assertIn('anntxid', log.critical.call_args[0][0])
+
+    def test_announce_arm_repayment_fails(self):
+        """A repayment-trigger failure still persists the txid and returns success."""
+        script = create_mod.TrustMeBroCreate(json={
+            'action': 'announce',
+            'bip44_index': 1000,
+            'interest_percent': 10.0,
+            'cid': 'QmABC',
+            'token': 'test-token',
+        })
+        action = mock.MagicMock()
+        action.txid = 'anntxid'
+        action.run.return_value = True
+
+        def fake_address(account=None, index=None):
+            return ACCOUNT if index == 1000 else OTHER
+
+        saved_states = []
+
+        def record_state(record):
+            saved_states.append(record['state'])
+
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'), \
+             mock.patch.object(create_mod, 'get_address_from_wallet', side_effect=fake_address), \
+             mock.patch.object(common, 'load_loan_record', return_value=None), \
+             mock.patch.object(common, 'utxos', return_value={'utxos': [{'value': 10000}]}), \
+             mock.patch.object(create_mod, 'get_action', return_value=action), \
+             mock.patch.object(common, 'save_repayment_address') as save_repay, \
+             mock.patch.object(script, '_arm_repayment', side_effect=Exception('boom')), \
+             mock.patch.object(common, 'save_loan_record', side_effect=record_state) as save_record, \
+             mock.patch.object(common, 'make_qr_data_uri', return_value='data:image/png;base64,xxx'), \
+             mock.patch.object(create_mod, 'LOG') as log:
+            script.run()
+
+        self.assertEqual(script.http_response['action'], 'announce')
+        self.assertEqual(script.http_response['announcement_txid'], 'anntxid')
+        save_repay.assert_called_once_with(ACCOUNT, OTHER)
+        self.assertTrue(any(r['announcement_txid'] == 'anntxid'
+                            for r in (call[0][0] for call in save_record.call_args_list)))
+        self.assertEqual(save_record.call_args_list[-1][0][0]['state'], 'needs_reconciliation')
+        self.assertEqual(saved_states, ['announcement_broadcast', 'needs_reconciliation'])
+        log.critical.assert_called()
+        self.assertIn('anntxid', log.critical.call_args[0][0])
+
+    def test_announce_repayment_address_derivation_fails(self):
+        """A repayment-address derivation failure still persists the txid."""
+        script = create_mod.TrustMeBroCreate(json={
+            'action': 'announce',
+            'bip44_index': 1000,
+            'interest_percent': 10.0,
+            'cid': 'QmABC',
+            'token': 'test-token',
+        })
+        action = mock.MagicMock()
+        action.txid = 'anntxid'
+        action.run.return_value = True
+
+        def fake_address(account=None, index=None):
+            if index == 1000:
+                return ACCOUNT
+            raise RuntimeError('boom')
+
+        saved_states = []
+
+        def record_state(record):
+            saved_states.append(record['state'])
+
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'), \
+             mock.patch.object(create_mod, 'get_address_from_wallet', side_effect=fake_address), \
+             mock.patch.object(common, 'load_loan_record', return_value=None), \
+             mock.patch.object(common, 'utxos', return_value={'utxos': [{'value': 10000}]}), \
+             mock.patch.object(create_mod, 'get_action', return_value=action), \
+             mock.patch.object(common, 'save_repayment_address') as save_repay, \
+             mock.patch.object(script, '_arm_repayment') as arm, \
+             mock.patch.object(common, 'save_loan_record', side_effect=record_state) as save_record, \
+             mock.patch.object(common, 'make_qr_data_uri', return_value='data:image/png;base64,xxx'), \
+             mock.patch.object(create_mod, 'LOG') as log:
+            script.run()
+
+        self.assertEqual(script.http_response['action'], 'announce')
+        self.assertEqual(script.http_response['announcement_txid'], 'anntxid')
+        self.assertIsNone(script.http_response['repayment_address'])
+        self.assertTrue(any(r['announcement_txid'] == 'anntxid' and r['repayment_address'] is None
+                            for r in (call[0][0] for call in save_record.call_args_list)))
+        self.assertEqual(save_record.call_args_list[-1][0][0]['state'], 'needs_reconciliation')
+        self.assertEqual(saved_states, ['announcement_broadcast', 'needs_reconciliation'])
+        save_repay.assert_not_called()
+        arm.assert_not_called()
+        log.critical.assert_called()
+        self.assertIn('anntxid', log.critical.call_args[0][0])
 
     def test_arm_repayment(self):
         """_arm_repayment configures a Received trigger and saves it."""
@@ -1528,6 +1757,24 @@ class TestStatusBuilders(unittest.TestCase):
              mock.patch.object(common, 'latest_block', return_value={'block': {'height': 900001}}):
             result = status_mod.build_status(ACCOUNT, include_qr=False)
         self.assertTrue(result['status']['deadline_missed'])
+
+    def test_build_status_record_state(self):
+        """A hosted record's on-disk state is surfaced as record_state."""
+        with mock.patch.object(common, 'transactions', return_value={'transactions': _loan_transactions()}), \
+             mock.patch.object(common, 'repayment_address_for', return_value=None), \
+             mock.patch.object(common, 'load_loan_record', return_value={'state': 'needs_reconciliation'}), \
+             mock.patch.object(status_mod, '_loan_document', return_value=(None, 'unavailable')):
+            result = status_mod.build_status(ACCOUNT, include_qr=False)
+        self.assertEqual(result['record_state'], 'needs_reconciliation')
+
+    def test_build_status_record_state_none(self):
+        """A non-hosted loan reports record_state None."""
+        with mock.patch.object(common, 'transactions', return_value={'transactions': _loan_transactions()}), \
+             mock.patch.object(common, 'repayment_address_for', return_value=None), \
+             mock.patch.object(common, 'load_loan_record', return_value=None), \
+             mock.patch.object(status_mod, '_loan_document', return_value=(None, 'unavailable')):
+            result = status_mod.build_status(ACCOUNT, include_qr=False)
+        self.assertIsNone(result['record_state'])
 
     def test_build_funded_probe_error(self):
         """A utxo fetch failure returns funded=False with an error."""
