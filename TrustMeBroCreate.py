@@ -65,6 +65,8 @@ class TrustMeBroCreate(SpellbookScript):
         common.load_env()
 
         if not common.api_token_authorized(self.json, common.signing_token_from_request()):
+            if not common.request_context_available():
+                LOG.error('TrustMeBroCreate rejected request: no active bottle request context; the X-TrustMeBro-Token header cannot be read and the token gate is failing closed')
             return self.exit_with_error('Unauthorized')
 
         if not isinstance(self.json, dict):

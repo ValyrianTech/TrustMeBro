@@ -79,4 +79,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`TrustMeBroCreate`** deadline validation was simplified (nested
   `deadline_utc` check flattened), and the repayment trigger id is now the
   f-string `TrustMeBroRepay_{index}` (cosmetic only; no behaviour change).
+- **The token gate now logs a distinct diagnostic when no bottle request
+  context is available.** `TrustMeBroCommon` gained a public
+  `request_context_available()` helper (True only when `bottle.request` is bound
+  to a genuine WSGI request) and `signing_token_from_request()` now logs a
+  distinct warning per failure mode (bottle not importable, no active request
+  context, header read failure, or an absent header with no context) instead of
+  silently swallowing every exception into `None`. `TrustMeBroCreate` and
+  `TrustMeBroRepayManual` log a distinct error when their token gate fails
+  closed for lack of a request context. Authorization behaviour is unchanged;
+  this only adds debuggability.
 - **`.gitignore`** now ignores the `.SWE/` directory.
