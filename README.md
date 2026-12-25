@@ -155,6 +155,24 @@ Then open `/html/TrustMeBroApp`. To create a loan:
    returns the `repayment_address` to display.
 
 
+## Environment variables
+
+The write endpoints — `/spellbook/triggers/TrustMeBroCreate/post` and
+`/spellbook/triggers/TrustMeBroRepayManual/post` — require a shared secret. Set
+it in the operator's `.env` (which the app already loads):
+
+    TRUSTMEBRO_API_TOKEN=<random secret>
+
+Requests must carry the token either as a `token` field in the JSON body or as
+the `X-TrustMeBro-Token` header. A request without it — or one made while the
+environment variable is unset — is rejected with `Unauthorized`.
+
+The borrower page injects the configured token into itself so the operator flow
+keeps working; it is still a write path and should only be exposed on a trusted
+network. The endpoints are otherwise unauthenticated and must only be exposed on
+a trusted network.
+
+
 ## Running the tests
 
 The suite is `test_trustmebro.py`, a `unittest` suite run under pytest.

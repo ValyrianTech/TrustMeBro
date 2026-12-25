@@ -13,6 +13,7 @@ logic: it reads the chain, measures honour, and reports it.
 """
 import contextlib
 import fcntl
+import hmac
 import json
 import os
 import re
@@ -45,6 +46,10 @@ REPAYMENT_INDEX_OFFSET = 500000
 
 
 ENV_FILE = '/home/wouter/spellbook_data/.env'
+
+# Name of the environment variable that holds the shared secret the write
+# endpoints require. See api_token_configured / api_token_authorized below.
+API_TOKEN_ENV = 'TRUSTMEBRO_API_TOKEN'
 
 
 def load_env(path=ENV_FILE):
@@ -86,6 +91,60 @@ def load_env(path=ENV_FILE):
             os.environ[key] = value
 
     return True
+
+
+def api_token_configured():
+    """True when the operator has set a non-empty ``TRUSTMEBRO_API_TOKEN``.
+
+    The write endpoints are gated on this shared secret. This helper reports
+    whether one is configured, so a page can decide whether to expose it.
+    """
+    return bool(os.environ.get(API_TOKEN_ENV))
+
+
+def api_token_authorized(data, token=None):
+    """Return True only when the supplied token matches the configured secret.
+
+    Fails closed: if no token is configured, or no usable token was supplied,
+    or the supplied token does not match, this returns False. A token is read
+    first from the explicit ``token`` argument (e.g. the ``X-TrustMeBro-Token``
+    header), then from the ``token`` field of ``data`` when ``data`` is a dict
+    (the parsed JSON request body). Comparison uses ``hmac.compare_digest`` so
+    it does not leak timing information about the expected value.
+
+    :param data: the parsed request body, or None / a non-dict
+    :param token: optional explicit token (e.g. from a header)
+    :return: True only on an exact, constant-time match
+    """
+    expected = os.environ.get(API_TOKEN_ENV)
+    if not expected:
+        return False
+
+    provided = token
+    if not provided and isinstance(data, dict):
+        provided = data.get('token')
+
+    if not isinstance(provided, str) or not provided:
+        return False
+
+    return hmac.compare_digest(provided, expected)
+
+
+def signing_token_from_request():
+    """Best-effort read of the ``X-TrustMeBro-Token`` request header.
+
+    The spellbook server constructs ``SpellbookScript`` with ``json`` set to the
+    merged body+query data only; HTTP headers are not passed into the script, so
+    this is a convenience for deployments where the bottle ``request`` is in
+    scope. It is defensive by design: any failure (bottle not importable, no
+    active request, header absent) returns None, so the write endpoints still
+    fail closed.
+    """
+    try:
+        from bottle import request
+        return request.headers.get('X-TrustMeBro-Token')
+    except Exception:  # noqa: BLE001 - header access is best-effort; fail closed
+        return None
 
 
 def _desired_testnet():

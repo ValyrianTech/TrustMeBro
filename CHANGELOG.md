@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Write endpoints now require a shared secret.** The `TrustMeBroCreate` and
+  `TrustMeBroRepayManual` HTTP POST endpoints were previously unauthenticated.
+  They now fail closed unless the request carries a token — either as a `token`
+  field in the JSON body or as the `X-TrustMeBro-Token` header — matching the
+  `TRUSTMEBRO_API_TOKEN` environment variable (loaded from the operator's
+  `.env`). A request without a matching token is rejected with `Unauthorized`.
+  The borrower page injects the configured token into itself so the operator
+  flow keeps working.
+
 ### Fixed
 
 - **Payout amount is sent as all available funds.** `TrustMeBroCommon.run_payout`
