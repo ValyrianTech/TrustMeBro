@@ -24,6 +24,9 @@ class TrustMeBroRepayManual(SpellbookScript):
         LOG.info(f'Running Spellbook Script: {os.path.splitext(os.path.basename(__file__))[0]}')
         common.load_env()
 
+        if not common.api_token_authorized(self.json, common.signing_token_from_request()):
+            return self.exit_with_error('Unauthorized')
+
         if not isinstance(self.json, dict) or not isinstance(self.json.get('address'), str):
             return self.exit_with_error('Expected a JSON body with an address')
 
