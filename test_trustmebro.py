@@ -1093,6 +1093,25 @@ class TestPage(unittest.TestCase):
         self.assertTrue(hasattr(TrustMeBroCreate, 'run'))
 
 
+class TestBorrowerJsToken(unittest.TestCase):
+    """The borrower JS sends the token only in the header, never the body."""
+
+    def _source(self):
+        """Read the borrower page's client-side script source."""
+        from apps.TrustMeBro.TrustMeBroBorrower import _read
+        source = _read('borrower.js')
+        self.assertTrue(source)
+        return source
+
+    def test_token_not_written_to_body(self):
+        """The token is never injected into the JSON request body."""
+        self.assertNotIn('body.token', self._source())
+
+    def test_token_still_sent_as_header(self):
+        """The token is still sent via the X-TrustMeBro-Token header."""
+        self.assertIn('X-TrustMeBro-Token', self._source())
+
+
 import importlib
 import json
 import os
