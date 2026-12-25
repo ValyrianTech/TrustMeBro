@@ -106,6 +106,13 @@ one thing on chain and another in prose.
 - **A loan whose instance is down still has its chain record.** Anyone can
   inspect the loan from another instance in read-only mode. Only the borrower's
   own instance can offer the repayment path (it knows `R`).
+- **Announcement is broadcast before repayment setup, and the record is saved
+  first.** The announcement is irreversible: its txid is persisted as soon as it
+  broadcasts (with `state: 'announcement_broadcast'`). If deriving the repayment
+  address or arming the repayment trigger then fails, the txid is still recorded
+  and the request still succeeds — the response returns a null `repayment_address`
+  when derivation fails — but the operator must reconcile the repayment path
+  manually.
 - **Blockhash/manual verification only.** This app reads through the configured
   block explorer. It trusts that explorer to report the chain correctly.
 
@@ -152,7 +159,9 @@ Then open `/html/TrustMeBroApp`. To create a loan:
    for one confirmation.
 3. `POST` `{"action": "announce", "bip44_index": ..., "interest_percent": 10.0, "cid": "..."}` —
    builds and broadcasts the announcement, creates the repayment trigger, and
-   returns the `repayment_address` to display.
+   returns the `repayment_address` to display. The announcement is irreversible:
+   once broadcast it is permanently on chain, and the app records its txid
+   immediately, before setting up the repayment path.
 
 
 ## Environment variables
