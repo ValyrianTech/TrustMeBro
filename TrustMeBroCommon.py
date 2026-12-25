@@ -360,10 +360,16 @@ def funding_transactions(account, transactions, announcement_txid=None):
     that seed (and the announcement's change) is not a loan, so anything at
     or before the announcement's block is excluded.
 
+    The value a funding transaction sends to the account is attributed back
+    to the transaction's input addresses proportionally by input value, so a
+    multi-input wallet's lenders each receive their share. A transaction whose
+    inputs have no attributable address (a coinbase, or unaddressed inputs)
+    cannot be repaid to anyone and is omitted from the result.
+
     :param account: the loan address
     :param transactions: the address's transactions, oldest first
     :param announcement_txid: txid of the announcement tx, excluded from funding
-    :return: list of dicts with txid, block_height and value
+    :return: list of dicts with txid, block_height, value, address and contributions
     """
     announcement_height = None
     if announcement_txid is not None:
@@ -393,18 +399,58 @@ def funding_transactions(account, transactions, announcement_txid=None):
         if value <= 0:
             continue
 
+        input_values = {}
+        for tx_input in tx.get('inputs', []):
+            address = tx_input.get('address')
+            if not address:
+                continue
+            input_values[address] = input_values.get(address, 0) + int(tx_input.get('value') or 0)
+
+        total_input = sum(input_values.values())
+        if total_input == 0:
+            LOG.warning(
+                f'Funding tx {tx.get("txid")} sends {value} sats to {account} '
+                'but has no attributable input addresses; omitting from funding'
+            )
+            continue
+
+        contributions = {}
+        leftover = value
+        for address, input_value in input_values.items():
+            share = value * input_value // total_input
+            contributions[address] = share
+            leftover -= share
+
+        if leftover:
+            largest = max(input_values, key=lambda a: (input_values[a], a))
+            contributions[largest] += leftover
+
+        if len(contributions) == 1:
+            address = next(iter(contributions))
+        else:
+            address = None
+            LOG.warning(
+                f'Funding tx {tx.get("txid")} attributes {value} sats across '
+                f'input addresses {sorted(contributions)}'
+            )
+
         funders.append({
             'txid': tx.get('txid'),
             'block_height': tx.get('block_height'),
             'value': value,
-            'address': tx.get('prime_input_address'),
+            'address': address,
+            'contributions': contributions,
         })
 
     return funders
 
 
 def principal_sats(funders):
-    """Total principal in satoshis from a list of funding transactions."""
+    """Total principal in satoshis from a list of funding transactions.
+
+    Unattributable funding transactions are omitted by funding_transactions(),
+    so this sums attributable funding only.
+    """
     return sum(funder['value'] for funder in funders)
 
 
@@ -618,16 +664,29 @@ def paid_to_lenders(repayment_address, transactions):
 def outstanding_by_lender(funders, bps, paid):
     """Compute each lender's remaining amount owed (promised minus paid).
 
-    :param funders: list of funding transactions (with 'address' and 'value')
+    Each funder's value is split into per-lender contributions. Funders produced
+    by ``funding_transactions`` carry an explicit 'contributions' dict; legacy
+    simple funder dicts (with only 'address' and 'value') are still accepted.
+
+    :param funders: list of funding transactions (with 'address', 'value' and,
+        optionally, 'contributions')
     :param bps: the loan's interest in basis points
     :param paid: dict mapping lender address -> satoshis already paid
     :return: dict mapping lender address -> satoshis still owed (only positive)
     """
     contributions = {}
     for funder in funders:
+        funder_contributions = funder.get('contributions')
         address = funder.get('address')
-        if address:
+        if funder_contributions:
+            for lender, value in funder_contributions.items():
+                contributions[lender] = contributions.get(lender, 0) + value
+        elif address:
             contributions[address] = contributions.get(address, 0) + funder['value']
+        else:
+            LOG.warning(
+                f'Funder {funder.get("txid")} has no address and no contributions; skipping'
+            )
 
     outstanding = {}
     for address, contribution in contributions.items():
