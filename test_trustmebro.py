@@ -1508,7 +1508,7 @@ class TestCreate(unittest.TestCase):
                             for r in (call[0][0] for call in save_record.call_args_list)))
         arm.assert_not_called()
         self.assertEqual(save_record.call_args_list[-1][0][0]['state'], 'needs_reconciliation')
-        self.assertEqual(saved_states[0], 'announcement_broadcast')
+        self.assertEqual(saved_states, ['announcement_broadcast', 'needs_reconciliation'])
         log.critical.assert_called()
         self.assertIn('anntxid', log.critical.call_args[0][0])
 
@@ -1552,7 +1552,7 @@ class TestCreate(unittest.TestCase):
         self.assertTrue(any(r['announcement_txid'] == 'anntxid'
                             for r in (call[0][0] for call in save_record.call_args_list)))
         self.assertEqual(save_record.call_args_list[-1][0][0]['state'], 'needs_reconciliation')
-        self.assertEqual(saved_states[0], 'announcement_broadcast')
+        self.assertEqual(saved_states, ['announcement_broadcast', 'needs_reconciliation'])
         log.critical.assert_called()
         self.assertIn('anntxid', log.critical.call_args[0][0])
 
@@ -1598,7 +1598,7 @@ class TestCreate(unittest.TestCase):
         self.assertTrue(any(r['announcement_txid'] == 'anntxid' and r['repayment_address'] is None
                             for r in (call[0][0] for call in save_record.call_args_list)))
         self.assertEqual(save_record.call_args_list[-1][0][0]['state'], 'needs_reconciliation')
-        self.assertEqual(saved_states[0], 'announcement_broadcast')
+        self.assertEqual(saved_states, ['announcement_broadcast', 'needs_reconciliation'])
         save_repay.assert_not_called()
         arm.assert_not_called()
         log.critical.assert_called()
