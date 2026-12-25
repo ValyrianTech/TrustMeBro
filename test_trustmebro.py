@@ -817,10 +817,25 @@ class TestApiToken(unittest.TestCase):
         with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'secret'}):
             self.assertTrue(common.api_token_authorized({'token': 'nope'}, 'secret'))
 
-    def test_authorized_explicit_empty_falls_back_to_body(self):
-        """An empty explicit token falls back to the body token."""
+    def test_authorized_explicit_empty_does_not_fall_back_to_body(self):
+        """An explicit empty token is authoritative and fails closed."""
         with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'secret'}):
-            self.assertTrue(common.api_token_authorized({'token': 'secret'}, ''))
+            self.assertFalse(common.api_token_authorized({'token': 'secret'}, ''))
+
+    def test_authorized_explicit_non_string_wins_over_body(self):
+        """An explicit non-string token fails closed even with a matching body."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'secret'}):
+            self.assertFalse(common.api_token_authorized({'token': 'secret'}, 123))
+
+    def test_authorized_explicit_wrong_wins_over_matching_body(self):
+        """An explicit mismatched token fails closed despite a matching body."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'secret'}):
+            self.assertFalse(common.api_token_authorized({'token': 'secret'}, 'nope'))
+
+    def test_authorized_non_dict_body_with_explicit_none(self):
+        """A non-dict body with an explicit None fails closed."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'secret'}):
+            self.assertFalse(common.api_token_authorized('not-a-dict', None))
 
     def test_signing_token_from_request_none(self):
         """Returns None when bottle cannot be imported."""
