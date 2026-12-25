@@ -1376,12 +1376,175 @@ class TestCreate(unittest.TestCase):
         self.assertEqual(script.http_response['repayment_address'], repay_addr)
         self.assertEqual(script.http_response['announcement_txid'], 'anntxid')
         save_repay.assert_called_once_with(loan_addr, repay_addr)
-        save_record.assert_called_once()
-        record = save_record.call_args[0][0]
+        self.assertEqual(save_record.call_count, 2)
+        record = save_record.call_args_list[-1][0][0]
         self.assertEqual(record['address'], loan_addr)
         self.assertEqual(record['bps'], 1000)
         self.assertEqual(record['cid'], 'QmABC')
         self.assertEqual(record['repayment_trigger_id'], 'TrustMeBroRepay_1000')
+        self.assertEqual(record['announcement_txid'], 'anntxid')
+        self.assertEqual(record['repayment_address'], repay_addr)
+        self.assertEqual(record['state'], 'active')
+
+    def test_announce_record_persisted_before_setup(self):
+        """The txid-carrying record is written before repayment setup runs."""
+        events = []
+        script = create_mod.TrustMeBroCreate(json={
+            'action': 'announce',
+            'bip44_index': 1000,
+            'interest_percent': 10.0,
+            'cid': 'QmABC',
+            'token': 'test-token',
+        })
+        action = mock.MagicMock()
+        action.txid = 'anntxid'
+        action.run.return_value = True
+
+        def fake_address(account=None, index=None):
+            return ACCOUNT if index == 1000 else OTHER
+
+        def record_save(record):
+            events.append(('record', record['announcement_txid'], record['state']))
+
+        def repay_save(account, address):
+            events.append(('repayment', account))
+
+        def arm(loan_address, repayment_address, index):
+            events.append(('arm', loan_address))
+
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'), \
+             mock.patch.object(create_mod, 'get_address_from_wallet', side_effect=fake_address), \
+             mock.patch.object(common, 'load_loan_record', return_value=None), \
+             mock.patch.object(common, 'utxos', return_value={'utxos': [{'value': 10000}]}), \
+             mock.patch.object(create_mod, 'get_action', return_value=action), \
+             mock.patch.object(common, 'save_loan_record', side_effect=record_save), \
+             mock.patch.object(common, 'save_repayment_address', side_effect=repay_save), \
+             mock.patch.object(script, '_arm_repayment', side_effect=arm), \
+             mock.patch.object(common, 'make_qr_data_uri', return_value='data:image/png;base64,xxx'):
+            script.run()
+
+        self.assertEqual(events, [
+            ('record', 'anntxid', 'announcement_broadcast'),
+            ('repayment', ACCOUNT),
+            ('arm', ACCOUNT),
+            ('record', 'anntxid', 'active'),
+        ])
+
+    def test_announce_save_repayment_address_fails(self):
+        """A repayment-mapping failure still persists the txid and returns success."""
+        script = create_mod.TrustMeBroCreate(json={
+            'action': 'announce',
+            'bip44_index': 1000,
+            'interest_percent': 10.0,
+            'cid': 'QmABC',
+            'token': 'test-token',
+        })
+        action = mock.MagicMock()
+        action.txid = 'anntxid'
+        action.run.return_value = True
+
+        def fake_address(account=None, index=None):
+            return ACCOUNT if index == 1000 else OTHER
+
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'), \
+             mock.patch.object(create_mod, 'get_address_from_wallet', side_effect=fake_address), \
+             mock.patch.object(common, 'load_loan_record', return_value=None), \
+             mock.patch.object(common, 'utxos', return_value={'utxos': [{'value': 10000}]}), \
+             mock.patch.object(create_mod, 'get_action', return_value=action), \
+             mock.patch.object(common, 'save_repayment_address', side_effect=Exception('boom')), \
+             mock.patch.object(common, 'save_loan_record') as save_record, \
+             mock.patch.object(script, '_arm_repayment') as arm, \
+             mock.patch.object(common, 'make_qr_data_uri', return_value='data:image/png;base64,xxx'), \
+             mock.patch.object(create_mod, 'LOG') as log:
+            script.run()
+
+        self.assertEqual(script.http_response['action'], 'announce')
+        self.assertEqual(script.http_response['announcement_txid'], 'anntxid')
+        self.assertTrue(any(r['announcement_txid'] == 'anntxid'
+                            for r in (call[0][0] for call in save_record.call_args_list)))
+        arm.assert_not_called()
+        log.critical.assert_called()
+        self.assertIn('anntxid', log.critical.call_args[0][0])
+
+    def test_announce_arm_repayment_fails(self):
+        """A repayment-trigger failure still persists the txid and returns success."""
+        script = create_mod.TrustMeBroCreate(json={
+            'action': 'announce',
+            'bip44_index': 1000,
+            'interest_percent': 10.0,
+            'cid': 'QmABC',
+            'token': 'test-token',
+        })
+        action = mock.MagicMock()
+        action.txid = 'anntxid'
+        action.run.return_value = True
+
+        def fake_address(account=None, index=None):
+            return ACCOUNT if index == 1000 else OTHER
+
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'), \
+             mock.patch.object(create_mod, 'get_address_from_wallet', side_effect=fake_address), \
+             mock.patch.object(common, 'load_loan_record', return_value=None), \
+             mock.patch.object(common, 'utxos', return_value={'utxos': [{'value': 10000}]}), \
+             mock.patch.object(create_mod, 'get_action', return_value=action), \
+             mock.patch.object(common, 'save_repayment_address') as save_repay, \
+             mock.patch.object(script, '_arm_repayment', side_effect=Exception('boom')), \
+             mock.patch.object(common, 'save_loan_record') as save_record, \
+             mock.patch.object(common, 'make_qr_data_uri', return_value='data:image/png;base64,xxx'), \
+             mock.patch.object(create_mod, 'LOG') as log:
+            script.run()
+
+        self.assertEqual(script.http_response['action'], 'announce')
+        self.assertEqual(script.http_response['announcement_txid'], 'anntxid')
+        save_repay.assert_called_once_with(ACCOUNT, OTHER)
+        self.assertTrue(any(r['announcement_txid'] == 'anntxid'
+                            for r in (call[0][0] for call in save_record.call_args_list)))
+        log.critical.assert_called()
+        self.assertIn('anntxid', log.critical.call_args[0][0])
+
+    def test_announce_repayment_address_derivation_fails(self):
+        """A repayment-address derivation failure still persists the txid."""
+        script = create_mod.TrustMeBroCreate(json={
+            'action': 'announce',
+            'bip44_index': 1000,
+            'interest_percent': 10.0,
+            'cid': 'QmABC',
+            'token': 'test-token',
+        })
+        action = mock.MagicMock()
+        action.txid = 'anntxid'
+        action.run.return_value = True
+
+        def fake_address(account=None, index=None):
+            if index == 1000:
+                return ACCOUNT
+            raise RuntimeError('boom')
+
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'), \
+             mock.patch.object(create_mod, 'get_address_from_wallet', side_effect=fake_address), \
+             mock.patch.object(common, 'load_loan_record', return_value=None), \
+             mock.patch.object(common, 'utxos', return_value={'utxos': [{'value': 10000}]}), \
+             mock.patch.object(create_mod, 'get_action', return_value=action), \
+             mock.patch.object(common, 'save_repayment_address') as save_repay, \
+             mock.patch.object(script, '_arm_repayment') as arm, \
+             mock.patch.object(common, 'save_loan_record') as save_record, \
+             mock.patch.object(common, 'make_qr_data_uri', return_value='data:image/png;base64,xxx'), \
+             mock.patch.object(create_mod, 'LOG') as log:
+            script.run()
+
+        self.assertEqual(script.http_response['action'], 'announce')
+        self.assertEqual(script.http_response['announcement_txid'], 'anntxid')
+        self.assertIsNone(script.http_response['repayment_address'])
+        self.assertTrue(any(r['announcement_txid'] == 'anntxid' and r['repayment_address'] is None
+                            for r in (call[0][0] for call in save_record.call_args_list)))
+        save_repay.assert_not_called()
+        arm.assert_not_called()
+        log.critical.assert_called()
+        self.assertIn('anntxid', log.critical.call_args[0][0])
 
     def test_arm_repayment(self):
         """_arm_repayment configures a Received trigger and saves it."""
