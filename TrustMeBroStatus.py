@@ -221,7 +221,7 @@ def build_hosted_list():
             'interest_percent': round((record.get('bps') or 0) / 100, 2),
             'cid': record.get('cid'),
             'state': record.get('state'),
-            'needs_reconciliation': record.get('state') == 'needs_reconciliation',
+            'needs_reconciliation': record.get('state') != 'active',
             'repayment_address': record.get('repayment_address'),
             'repayment_address_qr': common.make_qr_data_uri(record.get('repayment_address')),
             'status': status,
