@@ -112,7 +112,10 @@ one thing on chain and another in prose.
   address or arming the repayment trigger then fails, the txid is still recorded
   and the request still succeeds — the response returns a null `repayment_address`
   when derivation fails — but the operator must reconcile the repayment path
-  manually.
+  manually. The loan record's terminal state records the outcome:
+  `state: 'active'` when repayment setup succeeded, or
+  `state: 'needs_reconciliation'` when it did not, so a partially set up loan
+  remains identifiable on disk.
 - **Blockhash/manual verification only.** This app reads through the configured
   block explorer. It trusts that explorer to report the chain correctly.
 
