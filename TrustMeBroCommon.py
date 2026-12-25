@@ -111,24 +111,33 @@ def api_token_configured():
 def api_token_authorized(data, token=None):
     """Return True only when the supplied token matches the configured secret.
 
-    Fails closed: if no token is configured, or no usable token was supplied,
-    or the supplied token does not match, this returns False. A token is read
-    first from the explicit ``token`` argument (e.g. the ``X-TrustMeBro-Token``
-    header), then from the ``token`` field of ``data`` when ``data`` is a dict
-    (the parsed JSON request body). Comparison uses ``hmac.compare_digest`` so
-    it does not leak timing information about the expected value.
+    An explicit ``token`` argument (e.g. the ``X-TrustMeBro-Token`` header) is
+    authoritative whenever it is not None, even if it is empty: an explicit
+    empty string never matches and fails closed, it does NOT fall back to the
+    body token. The ``token`` field of ``data`` is consulted only when the
+    explicit argument is None and ``data`` is a dict (the parsed JSON request
+    body).
+
+    Fails closed when no ``TRUSTMEBRO_API_TOKEN`` is configured, when no usable
+    (non-empty string) token is supplied, or when the supplied token does not
+    match. Comparison uses ``hmac.compare_digest`` (constant time) so it does
+    not leak timing information about the expected value.
 
     :param data: the parsed request body, or None / a non-dict
-    :param token: optional explicit token (e.g. from a header)
+    :param token: optional explicit token (e.g. from a header); authoritative
+        whenever it is not None
     :return: True only on an exact, constant-time match
     """
     expected = os.environ.get(API_TOKEN_ENV)
     if not expected:
         return False
 
-    provided = token
-    if not provided and isinstance(data, dict):
+    if token is not None:
+        provided = token
+    elif isinstance(data, dict):
         provided = data.get('token')
+    else:
+        provided = None
 
     if not isinstance(provided, str) or not provided:
         return False
