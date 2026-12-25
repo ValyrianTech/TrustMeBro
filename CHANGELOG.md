@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Write endpoints now require a shared secret.** The `TrustMeBroCreate` and
+  `TrustMeBroRepayManual` HTTP POST endpoints were previously unauthenticated.
+  They now fail closed unless the request carries a token — either as a `token`
+  field in the JSON body or as the `X-TrustMeBro-Token` header — matching the
+  `TRUSTMEBRO_API_TOKEN` environment variable (loaded from the operator's
+  `.env`). A request without a matching token is rejected with `Unauthorized`.
+  The borrower page injects the configured token into itself so the operator
+  flow keeps working.
+- **Borrower page no longer leaks the write token to arbitrary visitors.** The
+  borrower page is served by the same unauthenticated GET trigger as the
+  read-only inspector, so injecting the shared `TRUSTMEBRO_API_TOKEN` into it
+  would hand the secret to anyone who can reach the page. The token is now
+  injected only for loopback origins (`127.0.0.1`, `::1`, or `localhost`) or
+  when the optional `TRUSTMEBRO_TOKEN_BOOTSTRAP` secret is presented as a
+  `token` query parameter; every other visitor gets the page without the token.
+  The threat model is documented in the module and in the README.
+
 ### Fixed
 
 - **Payout amount is sent as all available funds.** `TrustMeBroCommon.run_payout`
@@ -60,4 +79,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`TrustMeBroCreate`** deadline validation was simplified (nested
   `deadline_utc` check flattened), and the repayment trigger id is now the
   f-string `TrustMeBroRepay_{index}` (cosmetic only; no behaviour change).
+- **The token gate now logs a distinct diagnostic when no bottle request
+  context is available.** `TrustMeBroCommon` gained a public
+  `request_context_available()` helper (True only when `bottle.request` is bound
+  to a genuine WSGI request) and `signing_token_from_request()` now logs a
+  distinct warning per failure mode (bottle not importable, no active request
+  context, header read failure, or an absent header with no context) instead of
+  silently swallowing every exception into `None`. `TrustMeBroCreate` and
+  `TrustMeBroRepayManual` log a distinct error when their token gate fails
+  closed for lack of a request context. Authorization behaviour is unchanged;
+  this only adds debuggability.
 - **`.gitignore`** now ignores the `.SWE/` directory.

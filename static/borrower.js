@@ -10,6 +10,9 @@
   var CREATE = body.getAttribute('data-create-endpoint') || '/spellbook/triggers/TrustMeBroCreate/post';
   var REPAY = body.getAttribute('data-repay-endpoint') || '/spellbook/triggers/TrustMeBroRepayManual/post';
 
+  var tokenMeta = document.querySelector('meta[name="tmb-token"]');
+  var API_TOKEN = tokenMeta ? tokenMeta.getAttribute('content') : null;
+
   var POLL_INTERVAL_MS = 15000;
   var MAX_POLLS = 120; // ~30 minutes, then stop and offer the manual check
 
@@ -23,9 +26,13 @@
   }
 
   function postJson(url, payload) {
+    var headers = { 'Content-Type': 'application/json', 'Accept': 'application/json' };
+    if (API_TOKEN) {
+      headers['X-TrustMeBro-Token'] = API_TOKEN;
+    }
     return fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      headers: headers,
       body: JSON.stringify(payload)
     }).then(function (r) {
       return r.json().then(function (b) {

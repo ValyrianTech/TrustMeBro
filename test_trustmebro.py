@@ -766,6 +766,208 @@ class TestLoadEnv(unittest.TestCase):
         self.assertFalse(common.load_env('/nonexistent/path/to/.env'))
 
 
+class TestApiToken(unittest.TestCase):
+    """The shared-secret gate that protects the write endpoints."""
+
+    def test_configured_true(self):
+        """A non-empty token env var reports configured."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'secret'}):
+            self.assertTrue(common.api_token_configured())
+
+    def test_configured_false(self):
+        """A missing or empty token env var reports not configured."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': ''}):
+            self.assertFalse(common.api_token_configured())
+        with mock.patch.dict(os.environ):
+            os.environ.pop('TRUSTMEBRO_API_TOKEN', None)
+            self.assertFalse(common.api_token_configured())
+
+    def test_authorized_expected_unset(self):
+        """An unset expected token fails closed."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': ''}):
+            self.assertFalse(common.api_token_authorized({'token': 'anything'}, None))
+
+    def test_authorized_provided_missing(self):
+        """No token provided fails closed."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'secret'}):
+            self.assertFalse(common.api_token_authorized({}, None))
+
+    def test_authorized_provided_non_string(self):
+        """A non-string token fails closed."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'secret'}):
+            self.assertFalse(common.api_token_authorized({'token': 123}, None))
+
+    def test_authorized_from_body(self):
+        """A matching token in the body authorizes."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'secret'}):
+            self.assertTrue(common.api_token_authorized({'token': 'secret'}, None))
+
+    def test_authorized_explicit_arg(self):
+        """A matching explicit token authorizes."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'secret'}):
+            self.assertTrue(common.api_token_authorized(None, 'secret'))
+
+    def test_authorized_wrong_token(self):
+        """A mismatched token is rejected."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'secret'}):
+            self.assertFalse(common.api_token_authorized({'token': 'nope'}, None))
+
+    def test_authorized_matching_token(self):
+        """An exact token match authorizes (explicit arg wins over body)."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'secret'}):
+            self.assertTrue(common.api_token_authorized({'token': 'nope'}, 'secret'))
+
+    def test_authorized_explicit_empty_does_not_fall_back_to_body(self):
+        """An explicit empty token is authoritative and fails closed."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'secret'}):
+            self.assertFalse(common.api_token_authorized({'token': 'secret'}, ''))
+
+    def test_authorized_explicit_non_string_wins_over_body(self):
+        """An explicit non-string token fails closed even with a matching body."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'secret'}):
+            self.assertFalse(common.api_token_authorized({'token': 'secret'}, 123))
+
+    def test_authorized_explicit_wrong_wins_over_matching_body(self):
+        """An explicit mismatched token fails closed despite a matching body."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'secret'}):
+            self.assertFalse(common.api_token_authorized({'token': 'secret'}, 'nope'))
+
+    def test_authorized_non_dict_body_with_explicit_none(self):
+        """A non-dict body with an explicit None fails closed."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'secret'}):
+            self.assertFalse(common.api_token_authorized('not-a-dict', None))
+
+    def test_signing_token_from_request_none(self):
+        """Returns None when bottle cannot be imported."""
+        with mock.patch.dict(sys.modules, {'bottle': None}):
+            self.assertIsNone(common.signing_token_from_request())
+
+    def test_signing_token_from_request_header(self):
+        """Reads the token from a fake bottle request header."""
+        fake_bottle = types.ModuleType('bottle')
+        fake_request = mock.MagicMock()
+        fake_request.headers.get.return_value = 'secret'
+        fake_bottle.request = fake_request
+        with mock.patch.dict(sys.modules, {'bottle': fake_bottle}):
+            self.assertEqual(common.signing_token_from_request(), 'secret')
+
+    def test_signing_token_from_request_missing_header(self):
+        """Returns None when the header is absent."""
+        fake_bottle = types.ModuleType('bottle')
+        fake_request = mock.MagicMock()
+        fake_request.headers.get.return_value = None
+        fake_bottle.request = fake_request
+        with mock.patch.dict(sys.modules, {'bottle': fake_bottle}):
+            self.assertIsNone(common.signing_token_from_request())
+
+    def test_signing_token_from_request_raises(self):
+        """Returns None when reading the request raises."""
+        fake_bottle = types.ModuleType('bottle')
+        fake_request = mock.MagicMock()
+        fake_request.headers.get.side_effect = RuntimeError('no request context')
+        fake_bottle.request = fake_request
+        with mock.patch.dict(sys.modules, {'bottle': fake_bottle}):
+            self.assertIsNone(common.signing_token_from_request())
+
+    def test_request_context_available_false_when_bottle_missing(self):
+        """Returns False when bottle cannot be imported."""
+        with mock.patch.dict(sys.modules, {'bottle': None}):
+            self.assertFalse(common.request_context_available())
+
+    def test_request_context_available_false_when_request_raises(self):
+        """Returns False when reading request.environ raises RuntimeError."""
+
+        class RaisingRequest:
+            @property
+            def environ(self):
+                raise RuntimeError('Request context not initialized.')
+
+        fake_bottle = types.ModuleType('bottle')
+        fake_bottle.request = RaisingRequest()
+        with mock.patch.dict(sys.modules, {'bottle': fake_bottle}):
+            self.assertFalse(common.request_context_available())
+
+    def test_request_context_available_false_for_synthetic_environ(self):
+        """Returns False for bottle's main-thread synthetic environ."""
+        fake_bottle = types.ModuleType('bottle')
+        fake_request = mock.MagicMock()
+        fake_request.environ = {'bottle.request': object()}
+        fake_bottle.request = fake_request
+        with mock.patch.dict(sys.modules, {'bottle': fake_bottle}):
+            self.assertFalse(common.request_context_available())
+
+    def test_request_context_available_false_non_mapping_environ(self):
+        """Returns False when request.environ is not mapping-like."""
+        fake_bottle = types.ModuleType('bottle')
+        fake_request = mock.MagicMock()
+        fake_request.environ = object()
+        fake_bottle.request = fake_request
+        with mock.patch.dict(sys.modules, {'bottle': fake_bottle}):
+            self.assertFalse(common.request_context_available())
+
+    def test_request_context_available_true_for_wsgi_environ(self):
+        """Returns True for a genuine WSGI environ with REQUEST_METHOD."""
+        fake_bottle = types.ModuleType('bottle')
+        fake_request = mock.MagicMock()
+        fake_request.environ = {'REQUEST_METHOD': 'POST'}
+        fake_bottle.request = fake_request
+        with mock.patch.dict(sys.modules, {'bottle': fake_bottle}):
+            self.assertTrue(common.request_context_available())
+
+    def test_signing_token_from_request_missing_context_logs(self):
+        """Logs a request-context diagnostic when the header is unreadable."""
+
+        class NoContextRequest:
+            def __init__(self):
+                self.headers = mock.MagicMock()
+                self.headers.get.return_value = None
+
+            @property
+            def environ(self):
+                raise RuntimeError('Request context not initialized.')
+
+        fake_bottle = types.ModuleType('bottle')
+        fake_bottle.request = NoContextRequest()
+        with mock.patch.dict(sys.modules, {'bottle': fake_bottle}), \
+             mock.patch.object(common, 'LOG') as log:
+            self.assertIsNone(common.signing_token_from_request())
+        log.warning.assert_called_once()
+        self.assertIn('request context', log.warning.call_args[0][0])
+
+    def test_signing_token_from_request_bottle_missing_logs(self):
+        """Logs a diagnostic and returns None when bottle is not importable."""
+        with mock.patch.dict(sys.modules, {'bottle': None}), \
+             mock.patch.object(common, 'LOG') as log:
+            self.assertIsNone(common.signing_token_from_request())
+        log.warning.assert_called_once()
+        self.assertIn('bottle is not importable', log.warning.call_args[0][0])
+
+    def test_signing_token_from_request_other_error_logs(self):
+        """Logs a diagnostic and returns None on a non-RuntimeError failure."""
+        fake_bottle = types.ModuleType('bottle')
+        fake_request = mock.MagicMock()
+        fake_request.headers.get.side_effect = ValueError('boom')
+        fake_bottle.request = fake_request
+        with mock.patch.dict(sys.modules, {'bottle': fake_bottle}), \
+             mock.patch.object(common, 'LOG') as log:
+            self.assertIsNone(common.signing_token_from_request())
+        log.warning.assert_called_once()
+        self.assertIn('reading the request header failed', log.warning.call_args[0][0])
+
+    def test_signing_token_from_request_absent_header_without_context_logs(self):
+        """Logs a diagnostic when the header is absent and no context exists."""
+        fake_bottle = types.ModuleType('bottle')
+        fake_request = mock.MagicMock()
+        fake_request.headers.get.return_value = None
+        fake_request.environ = {'bottle.request': object()}
+        fake_bottle.request = fake_request
+        with mock.patch.dict(sys.modules, {'bottle': fake_bottle}), \
+             mock.patch.object(common, 'LOG') as log:
+            self.assertIsNone(common.signing_token_from_request())
+        log.warning.assert_called_once()
+        self.assertIn('no active request context was found', log.warning.call_args[0][0])
+
+
 class TestNetworkSelection(unittest.TestCase):
     """The app reads the chain the wallet is configured for (testnet or mainnet)."""
 
@@ -906,6 +1108,25 @@ class TestPage(unittest.TestCase):
         self.assertTrue(hasattr(TrustMeBroCreate, 'run'))
 
 
+class TestBorrowerJsToken(unittest.TestCase):
+    """The borrower JS sends the token only in the header, never the body."""
+
+    def _source(self):
+        """Read the borrower page's client-side script source."""
+        from apps.TrustMeBro.TrustMeBroBorrower import _read
+        source = _read('borrower.js')
+        self.assertTrue(source)
+        return source
+
+    def test_token_not_written_to_body(self):
+        """The token is never injected into the JSON request body."""
+        self.assertNotIn('body.token', self._source())
+
+    def test_token_still_sent_as_header(self):
+        """The token is still sent via the X-TrustMeBro-Token header."""
+        self.assertIn('X-TrustMeBro-Token', self._source())
+
+
 import importlib
 import json
 import os
@@ -940,16 +1161,47 @@ class TestCreate(unittest.TestCase):
     """The two-step create flow: dispatch, prepare, full, announce, arm."""
 
     def test_run_non_dict_json(self):
-        """A non-dict JSON body is rejected."""
+        """A non-dict JSON body is rejected after the token gate passes."""
         script = create_mod.TrustMeBroCreate(json='not a dict')
-        with mock.patch.object(common, 'load_env'):
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'), \
+             mock.patch.object(common, 'signing_token_from_request', return_value='test-token'):
             script.run()
         self.assertEqual(script.http_response, {'error': 'Expected a JSON body'})
 
+    def test_run_unauthorized_env_unset(self):
+        """A request fails closed when no token is configured."""
+        script = create_mod.TrustMeBroCreate(json={'action': 'prepare'})
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': ''}), \
+             mock.patch.object(common, 'load_env'):
+            script.run()
+        self.assertEqual(script.http_response, {'error': 'Unauthorized'})
+
+    def test_run_unauthorized_wrong_token(self):
+        """A mismatched token is rejected."""
+        script = create_mod.TrustMeBroCreate(json={'action': 'prepare', 'token': 'wrong'})
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'):
+            script.run()
+        self.assertEqual(script.http_response, {'error': 'Unauthorized'})
+
+    def test_run_unauthorized_no_request_context_logs(self):
+        """A failing token gate logs when no request context is available."""
+        script = create_mod.TrustMeBroCreate(json={'action': 'prepare'})
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'), \
+             mock.patch.object(common, 'request_context_available', return_value=False), \
+             mock.patch.object(create_mod, 'LOG') as log:
+            script.run()
+        self.assertEqual(script.http_response, {'error': 'Unauthorized'})
+        log.error.assert_called_once()
+        self.assertIn('no active bottle request context', log.error.call_args[0][0])
+
     def test_prepare(self):
         """action=prepare derives a fresh address and a funding minimum."""
-        script = create_mod.TrustMeBroCreate(json={'action': 'prepare'})
+        script = create_mod.TrustMeBroCreate(json={'action': 'prepare', 'token': 'test-token'})
         with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
              mock.patch.object(common, 'LOANS_DIR', tmp), \
              mock.patch.object(common, 'load_env'), \
              mock.patch.object(create_mod, 'get_address_from_wallet', return_value=ACCOUNT), \
@@ -963,8 +1215,9 @@ class TestCreate(unittest.TestCase):
 
     def test_full_success(self):
         """action=full pins a document and returns a prepared address."""
-        script = create_mod.TrustMeBroCreate(json={'action': 'full', 'interest_percent': 10.0})
+        script = create_mod.TrustMeBroCreate(json={'action': 'full', 'interest_percent': 10.0, 'token': 'test-token'})
         with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
              mock.patch.object(common, 'LOANS_DIR', tmp), \
              mock.patch.object(common, 'load_env'), \
              mock.patch.object(common, 'build_document', return_value={'interest_percent': 10.0}), \
@@ -980,16 +1233,18 @@ class TestCreate(unittest.TestCase):
 
     def test_full_document_none(self):
         """A missing rate is rejected with an error."""
-        script = create_mod.TrustMeBroCreate(json={'action': 'full', 'interest_percent': 10.0})
-        with mock.patch.object(common, 'load_env'), \
+        script = create_mod.TrustMeBroCreate(json={'action': 'full', 'interest_percent': 10.0, 'token': 'test-token'})
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'), \
              mock.patch.object(common, 'build_document', return_value=None):
             script.run()
         self.assertEqual(script.http_response, {'error': 'interest_percent must be a non-negative number'})
 
     def test_full_invalid_deadline(self):
         """An unparseable deadline is rejected."""
-        script = create_mod.TrustMeBroCreate(json={'action': 'full', 'interest_percent': 10.0, 'deadline_utc': 'bad'})
-        with mock.patch.object(common, 'load_env'), \
+        script = create_mod.TrustMeBroCreate(json={'action': 'full', 'interest_percent': 10.0, 'deadline_utc': 'bad', 'token': 'test-token'})
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'), \
              mock.patch.object(common, 'build_document', return_value={'interest_percent': 10.0, 'deadline_utc': 'bad'}), \
              mock.patch.object(common, 'parse_deadline_utc', return_value=None):
             script.run()
@@ -997,8 +1252,9 @@ class TestCreate(unittest.TestCase):
 
     def test_full_add_json_raises(self):
         """An IPFS pin failure is reported as an error."""
-        script = create_mod.TrustMeBroCreate(json={'action': 'full', 'interest_percent': 10.0})
-        with mock.patch.object(common, 'load_env'), \
+        script = create_mod.TrustMeBroCreate(json={'action': 'full', 'interest_percent': 10.0, 'token': 'test-token'})
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'), \
              mock.patch.object(common, 'build_document', return_value={'interest_percent': 10.0}), \
              mock.patch('helpers.ipfshelpers.add_json', side_effect=Exception('boom')):
             script.run()
@@ -1006,8 +1262,9 @@ class TestCreate(unittest.TestCase):
 
     def test_full_normalise_cid_none(self):
         """An unusable IPFS CID is reported as an error."""
-        script = create_mod.TrustMeBroCreate(json={'action': 'full', 'interest_percent': 10.0})
-        with mock.patch.object(common, 'load_env'), \
+        script = create_mod.TrustMeBroCreate(json={'action': 'full', 'interest_percent': 10.0, 'token': 'test-token'})
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'), \
              mock.patch.object(common, 'build_document', return_value={'interest_percent': 10.0}), \
              mock.patch('helpers.ipfshelpers.add_json', return_value='/ipfs/QmABC'), \
              mock.patch.object(common, 'normalise_cid', return_value=None):
@@ -1016,36 +1273,41 @@ class TestCreate(unittest.TestCase):
 
     def test_announce_missing_index(self):
         """A missing bip44_index is rejected."""
-        script = create_mod.TrustMeBroCreate(json={'action': 'announce'})
-        with mock.patch.object(common, 'load_env'):
+        script = create_mod.TrustMeBroCreate(json={'action': 'announce', 'token': 'test-token'})
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'):
             script.run()
         self.assertEqual(script.http_response, {'error': 'bip44_index is required (call action=prepare first)'})
 
     def test_announce_bad_interest(self):
         """A non-numeric interest percent is rejected."""
-        script = create_mod.TrustMeBroCreate(json={'action': 'announce', 'bip44_index': 1000, 'interest_percent': 'x'})
-        with mock.patch.object(common, 'load_env'):
+        script = create_mod.TrustMeBroCreate(json={'action': 'announce', 'bip44_index': 1000, 'interest_percent': 'x', 'token': 'test-token'})
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'):
             script.run()
         self.assertEqual(script.http_response, {'error': 'interest_percent must be a non-negative number'})
 
     def test_announce_bad_cid(self):
         """An invalid CID is rejected."""
-        script = create_mod.TrustMeBroCreate(json={'action': 'announce', 'bip44_index': 1000, 'interest_percent': 10.0, 'cid': 'Qm-abc'})
-        with mock.patch.object(common, 'load_env'):
+        script = create_mod.TrustMeBroCreate(json={'action': 'announce', 'bip44_index': 1000, 'interest_percent': 10.0, 'cid': 'Qm-abc', 'token': 'test-token'})
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'):
             script.run()
         self.assertEqual(script.http_response, {'error': 'cid is required and must be a valid content identifier'})
 
     def test_announce_encode_failure(self):
         """An unencodable announcement is rejected."""
-        script = create_mod.TrustMeBroCreate(json={'action': 'announce', 'bip44_index': 1000, 'interest_percent': 1000000.0, 'cid': 'QmABC'})
-        with mock.patch.object(common, 'load_env'):
+        script = create_mod.TrustMeBroCreate(json={'action': 'announce', 'bip44_index': 1000, 'interest_percent': 1000000.0, 'cid': 'QmABC', 'token': 'test-token'})
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'):
             script.run()
         self.assertEqual(script.http_response, {'error': 'Unable to encode the announcement payload'})
 
     def test_announce_already_announced(self):
         """An address that already has an announcement is rejected."""
-        script = create_mod.TrustMeBroCreate(json={'action': 'announce', 'bip44_index': 1000, 'interest_percent': 10.0, 'cid': 'QmABC'})
-        with mock.patch.object(common, 'load_env'), \
+        script = create_mod.TrustMeBroCreate(json={'action': 'announce', 'bip44_index': 1000, 'interest_percent': 10.0, 'cid': 'QmABC', 'token': 'test-token'})
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'), \
              mock.patch.object(create_mod, 'get_address_from_wallet', return_value=ACCOUNT), \
              mock.patch.object(common, 'load_loan_record', return_value={'announcement_txid': 'txid'}):
             script.run()
@@ -1053,8 +1315,9 @@ class TestCreate(unittest.TestCase):
 
     def test_announce_no_utxos(self):
         """An unfunded address is rejected."""
-        script = create_mod.TrustMeBroCreate(json={'action': 'announce', 'bip44_index': 1000, 'interest_percent': 10.0, 'cid': 'QmABC'})
-        with mock.patch.object(common, 'load_env'), \
+        script = create_mod.TrustMeBroCreate(json={'action': 'announce', 'bip44_index': 1000, 'interest_percent': 10.0, 'cid': 'QmABC', 'token': 'test-token'})
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'), \
              mock.patch.object(create_mod, 'get_address_from_wallet', return_value=ACCOUNT), \
              mock.patch.object(common, 'load_loan_record', return_value=None), \
              mock.patch.object(common, 'utxos', return_value={}), \
@@ -1064,11 +1327,12 @@ class TestCreate(unittest.TestCase):
 
     def test_announce_broadcast_fails(self):
         """A failed announcement broadcast is reported as an error."""
-        script = create_mod.TrustMeBroCreate(json={'action': 'announce', 'bip44_index': 1000, 'interest_percent': 10.0, 'cid': 'QmABC'})
+        script = create_mod.TrustMeBroCreate(json={'action': 'announce', 'bip44_index': 1000, 'interest_percent': 10.0, 'cid': 'QmABC', 'token': 'test-token'})
         action = mock.MagicMock()
         action.run.return_value = False
         action.txid = None
-        with mock.patch.object(common, 'load_env'), \
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'), \
              mock.patch.object(create_mod, 'get_address_from_wallet', return_value=ACCOUNT), \
              mock.patch.object(common, 'load_loan_record', return_value=None), \
              mock.patch.object(common, 'utxos', return_value={'utxos': [{'value': 10000}]}), \
@@ -1083,6 +1347,7 @@ class TestCreate(unittest.TestCase):
             'bip44_index': 1000,
             'interest_percent': 10.0,
             'cid': 'QmABC',
+            'token': 'test-token',
         })
         loan_addr = ACCOUNT
         repay_addr = OTHER
@@ -1094,7 +1359,8 @@ class TestCreate(unittest.TestCase):
         def fake_address(account=None, index=None):
             return loan_addr if index == 1000 else repay_addr
 
-        with mock.patch.object(common, 'load_env'), \
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'), \
              mock.patch.object(create_mod, 'get_address_from_wallet', side_effect=fake_address), \
              mock.patch.object(common, 'load_loan_record', return_value=None), \
              mock.patch.object(common, 'utxos', return_value={'utxos': [{'value': 10000}]}), \
@@ -1411,31 +1677,64 @@ class TestRepayManual(unittest.TestCase):
     """The manual repayment endpoint."""
 
     def test_run_non_dict_json(self):
-        """A non-dict body is rejected."""
+        """A non-dict body is rejected after the token gate passes."""
         script = repay_manual_mod.TrustMeBroRepayManual(json='not a dict')
-        with mock.patch.object(common, 'load_env'):
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'), \
+             mock.patch.object(common, 'signing_token_from_request', return_value='test-token'):
             script.run()
         self.assertEqual(script.http_response, {'error': 'Expected a JSON body with an address'})
 
+    def test_run_unauthorized_env_unset(self):
+        """A request fails closed when no token is configured."""
+        script = repay_manual_mod.TrustMeBroRepayManual(json={'address': ACCOUNT})
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': ''}), \
+             mock.patch.object(common, 'load_env'):
+            script.run()
+        self.assertEqual(script.http_response, {'error': 'Unauthorized'})
+
+    def test_run_unauthorized_wrong_token(self):
+        """A mismatched token is rejected."""
+        script = repay_manual_mod.TrustMeBroRepayManual(json={'address': ACCOUNT, 'token': 'wrong'})
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'):
+            script.run()
+        self.assertEqual(script.http_response, {'error': 'Unauthorized'})
+
+    def test_run_unauthorized_no_request_context_logs(self):
+        """A failing token gate logs when no request context is available."""
+        script = repay_manual_mod.TrustMeBroRepayManual(json={'address': ACCOUNT})
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'), \
+             mock.patch.object(common, 'request_context_available', return_value=False), \
+             mock.patch.object(repay_manual_mod, 'LOG') as log:
+            script.run()
+        self.assertEqual(script.http_response, {'error': 'Unauthorized'})
+        log.error.assert_called_once()
+        self.assertIn('no active bottle request context', log.error.call_args[0][0])
+
     def test_run_no_address(self):
         """A body without an address is rejected."""
-        script = repay_manual_mod.TrustMeBroRepayManual(json={})
-        with mock.patch.object(common, 'load_env'):
+        script = repay_manual_mod.TrustMeBroRepayManual(json={'token': 'test-token'})
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'):
             script.run()
         self.assertEqual(script.http_response, {'error': 'Expected a JSON body with an address'})
 
     def test_run_invalid_address(self):
         """An invalid address is rejected."""
-        script = repay_manual_mod.TrustMeBroRepayManual(json={'address': 'bad'})
-        with mock.patch.object(common, 'load_env'), \
+        script = repay_manual_mod.TrustMeBroRepayManual(json={'address': 'bad', 'token': 'test-token'})
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'), \
              mock.patch.object(repay_manual_mod, 'valid_address', return_value=False):
             script.run()
         self.assertEqual(script.http_response, {'error': 'Not a valid Bitcoin address'})
 
     def test_run_not_hosted(self):
         """A loan not hosted locally is rejected."""
-        script = repay_manual_mod.TrustMeBroRepayManual(json={'address': ACCOUNT})
-        with mock.patch.object(common, 'load_env'), \
+        script = repay_manual_mod.TrustMeBroRepayManual(json={'address': ACCOUNT, 'token': 'test-token'})
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'), \
              mock.patch.object(repay_manual_mod, 'valid_address', return_value=True), \
              mock.patch.object(common, 'load_loan_record', return_value=None):
             script.run()
@@ -1443,14 +1742,157 @@ class TestRepayManual(unittest.TestCase):
 
     def test_run_success(self):
         """A hosted loan triggers a payout."""
-        script = repay_manual_mod.TrustMeBroRepayManual(json={'address': ACCOUNT})
-        with mock.patch.object(common, 'load_env'), \
+        script = repay_manual_mod.TrustMeBroRepayManual(json={'address': ACCOUNT, 'token': 'test-token'})
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'), \
              mock.patch.object(repay_manual_mod, 'valid_address', return_value=True), \
              mock.patch.object(common, 'load_loan_record', return_value={'bip44_index': 1000}), \
              mock.patch.object(common, 'run_payout', return_value={'status': 'paid'}) as payout:
             script.run()
         self.assertEqual(script.http_response, {'status': 'paid'})
         self.assertEqual(payout.call_args[1]['loan_address'], ACCOUNT)
+
+
+class TestRequestContextDuringDispatch(unittest.TestCase):
+    """bottle.request is bound to the WSGI context while run() executes."""
+
+    def _dispatch(self, route_path, script_factory, body_bytes, header_token='test-token'):
+        """Drive a bottle app through its WSGI interface in a fresh thread.
+
+        ``header_token`` is the value placed in the ``X-TrustMeBro-Token``
+        header. Passing ``None`` omits the header entirely, so a test can
+        exercise the missing-header path.
+        """
+        import concurrent.futures
+        import io
+
+        import bottle
+
+        environ = {
+            'REQUEST_METHOD': 'POST',
+            'PATH_INFO': route_path,
+            'QUERY_STRING': '',
+            'CONTENT_TYPE': 'application/json',
+            'CONTENT_LENGTH': str(len(body_bytes)),
+            'wsgi.input': io.BytesIO(body_bytes),
+            'wsgi.errors': io.StringIO(),
+            'wsgi.url_scheme': 'http',
+            'SERVER_NAME': 'localhost',
+            'SERVER_PORT': '80',
+        }
+        if header_token is not None:
+            environ['HTTP_X_TRUSTMEBRO_TOKEN'] = header_token
+
+        captured = {}
+        app = bottle.Bottle()
+
+        def handler():
+            captured['request_context_available'] = common.request_context_available()
+            data = {**(bottle.request.json if isinstance(bottle.request.json, dict) else {}),
+                    **dict(bottle.request.query)}
+            script = script_factory(data)
+            script.run()
+            captured['http_response'] = script.http_response
+            return json.dumps(script.http_response)
+
+        app.route(route_path, method='POST', callback=handler)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(lambda: list(app(environ, lambda s, h: None))).result()
+
+        return captured
+
+    def test_create_run_sees_request_context(self):
+        """The create endpoint reads the token from the live WSGI context."""
+        body = json.dumps({'action': 'prepare'}).encode()
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'), \
+             mock.patch.object(common, 'LOANS_DIR', tmp), \
+             mock.patch.object(create_mod, 'get_address_from_wallet', return_value=ACCOUNT), \
+             mock.patch.object(create_mod, 'get_minimum_output_value', return_value=5000), \
+             mock.patch.object(common, 'make_qr_data_uri', return_value='data:image/png;base64,xxx'):
+            captured = self._dispatch(
+                '/spellbook/triggers/TrustMeBroCreate/post',
+                lambda data: create_mod.TrustMeBroCreate(json=data),
+                body,
+            )
+        self.assertTrue(captured['request_context_available'])
+        self.assertEqual(captured['http_response']['action'], 'prepare')
+        self.assertEqual(captured['http_response']['loan_address'], ACCOUNT)
+
+    def test_repay_manual_run_sees_request_context(self):
+        """The repay endpoint reads the token from the live WSGI context."""
+        body = json.dumps({'address': ACCOUNT}).encode()
+        sentinel = {'status': 'paid', 'sentinel': True}
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'), \
+             mock.patch.object(repay_manual_mod, 'valid_address', return_value=True), \
+             mock.patch.object(common, 'load_loan_record', return_value={'address': ACCOUNT}), \
+             mock.patch.object(common, 'run_payout', return_value=sentinel):
+            captured = self._dispatch(
+                '/spellbook/triggers/TrustMeBroRepayManual/post',
+                lambda data: repay_manual_mod.TrustMeBroRepayManual(json=data),
+                body,
+            )
+        self.assertTrue(captured['request_context_available'])
+        self.assertEqual(captured['http_response'], sentinel)
+
+    def test_create_run_missing_header_is_unauthorized(self):
+        """The create endpoint rejects a request with no header token."""
+        body = json.dumps({'action': 'prepare'}).encode()
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'):
+            captured = self._dispatch(
+                '/spellbook/triggers/TrustMeBroCreate/post',
+                lambda data: create_mod.TrustMeBroCreate(json=data),
+                body,
+                header_token=None,
+            )
+        self.assertTrue(captured['request_context_available'])
+        self.assertEqual(captured['http_response'], {'error': 'Unauthorized'})
+
+    def test_create_run_wrong_header_is_unauthorized(self):
+        """The create endpoint rejects a mismatched header token."""
+        body = json.dumps({'action': 'prepare'}).encode()
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'):
+            captured = self._dispatch(
+                '/spellbook/triggers/TrustMeBroCreate/post',
+                lambda data: create_mod.TrustMeBroCreate(json=data),
+                body,
+                header_token='wrong-token',
+            )
+        self.assertTrue(captured['request_context_available'])
+        self.assertEqual(captured['http_response'], {'error': 'Unauthorized'})
+
+    def test_repay_manual_run_missing_header_is_unauthorized(self):
+        """The repay endpoint rejects a request with no header token."""
+        body = json.dumps({'address': ACCOUNT}).encode()
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'):
+            captured = self._dispatch(
+                '/spellbook/triggers/TrustMeBroRepayManual/post',
+                lambda data: repay_manual_mod.TrustMeBroRepayManual(json=data),
+                body,
+                header_token=None,
+            )
+        self.assertTrue(captured['request_context_available'])
+        self.assertEqual(captured['http_response'], {'error': 'Unauthorized'})
+
+    def test_repay_manual_run_wrong_header_is_unauthorized(self):
+        """The repay endpoint rejects a mismatched header token."""
+        body = json.dumps({'address': ACCOUNT}).encode()
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'):
+            captured = self._dispatch(
+                '/spellbook/triggers/TrustMeBroRepayManual/post',
+                lambda data: repay_manual_mod.TrustMeBroRepayManual(json=data),
+                body,
+                header_token='wrong-token',
+            )
+        self.assertTrue(captured['request_context_available'])
+        self.assertEqual(captured['http_response'], {'error': 'Unauthorized'})
 
 
 class TestPageReadMissing(unittest.TestCase):
@@ -1487,6 +1929,221 @@ class TestPageReadMissing(unittest.TestCase):
         script.run()
         self.assertIn('<style>', script.http_response)
         self.assertIn('<script>', script.http_response)
+
+
+class TestBorrowerAuth(unittest.TestCase):
+    """The borrower page exposes the configured token only to trusted origins."""
+
+    def test_render_injects_token_meta(self):
+        """A configured token is injected as a meta tag for a loopback request."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'sekret'}):
+            page = borrower_mod.render_page(remote_addr='127.0.0.1')
+        self.assertIn('<meta name="tmb-token" content="sekret">', page)
+
+    def test_render_no_token_meta_when_unset(self):
+        """No token is injected when the env var is unset."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': ''}):
+            page = borrower_mod.render_page()
+        self.assertNotIn('<meta name="tmb-token"', page)
+
+    def test_render_escapes_token(self):
+        """The token is HTML-escaped in the meta tag."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'a"b<c>d&e'}):
+            page = borrower_mod.render_page(remote_addr='127.0.0.1')
+        self.assertIn('content="a&quot;b&lt;c&gt;d&amp;e"', page)
+        self.assertNotIn('content="a"b<c>d&e"', page)
+
+    def test_render_withholds_token_for_remote_request(self):
+        """A remote origin does not receive the token in the page."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'sekret'}):
+            page = borrower_mod.render_page(remote_addr='203.0.113.5')
+        self.assertNotIn('<meta name="tmb-token"', page)
+
+    def test_render_withholds_token_when_origin_unknown(self):
+        """An undeterminable origin does not receive the token (fails closed)."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'sekret'}):
+            page = borrower_mod.render_page()
+        self.assertNotIn('<meta name="tmb-token"', page)
+
+    def test_render_injects_token_for_bootstrap(self):
+        """A matching bootstrap secret exposes the token to a remote origin."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'sekret',
+                                          'TRUSTMEBRO_TOKEN_BOOTSTRAP': 'boot'}):
+            page = borrower_mod.render_page(remote_addr='203.0.113.5', bootstrap='boot')
+        self.assertIn('<meta name="tmb-token" content="sekret">', page)
+
+    def test_render_rejects_wrong_bootstrap(self):
+        """A wrong bootstrap secret does not expose the token."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'sekret',
+                                          'TRUSTMEBRO_TOKEN_BOOTSTRAP': 'boot'}):
+            page = borrower_mod.render_page(remote_addr='203.0.113.5', bootstrap='wrong')
+        self.assertNotIn('<meta name="tmb-token"', page)
+
+    def test_run_reads_request_for_injection(self):
+        """The run method reads the live request and injects the token."""
+        script = borrower_mod.TrustMeBroBorrower()
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'sekret'}), \
+             mock.patch.object(common, 'load_env') as load_env, \
+             mock.patch.object(common, 'request_remote_addr', return_value='127.0.0.1') as remote_addr, \
+             mock.patch.object(common, 'request_bootstrap_token', return_value=None) as bootstrap:
+            script.run()
+        load_env.assert_called_once()
+        remote_addr.assert_called_once()
+        bootstrap.assert_called_once()
+        self.assertIn('<meta name="tmb-token" content="sekret">', script.http_response)
+
+    def test_run_withholds_token_for_remote_request(self):
+        """The run method withholds the token for a remote origin."""
+        script = borrower_mod.TrustMeBroBorrower()
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'sekret'}), \
+             mock.patch.object(common, 'load_env'), \
+             mock.patch.object(common, 'request_remote_addr', return_value='203.0.113.5'), \
+             mock.patch.object(common, 'request_bootstrap_token', return_value=None):
+            script.run()
+        self.assertNotIn('<meta name="tmb-token"', script.http_response)
+
+    def test_run_calls_load_env(self):
+        """The borrower script loads the operator .env before rendering."""
+        script = borrower_mod.TrustMeBroBorrower()
+        with mock.patch.object(common, 'load_env') as load_env, \
+             mock.patch.object(borrower_mod, 'render_page', return_value='<html></html>'):
+            script.run()
+        load_env.assert_called_once()
+        self.assertEqual(script.http_response, '<html></html>')
+
+
+class TestRequestOrigin(unittest.TestCase):
+    """The request-origin helpers that gate token injection on the borrower page."""
+
+    def test_request_remote_addr_import_fails(self):
+        """Returns None when bottle cannot be imported."""
+        with mock.patch.dict(sys.modules, {'bottle': None}):
+            self.assertIsNone(common.request_remote_addr())
+
+    def test_request_remote_addr_returns_stripped(self):
+        """Reads and strips the client address from a fake bottle request."""
+        fake_bottle = types.ModuleType('bottle')
+        fake_request = mock.MagicMock()
+        fake_request.remote_addr = '  127.0.0.1  '
+        fake_bottle.request = fake_request
+        with mock.patch.dict(sys.modules, {'bottle': fake_bottle}):
+            self.assertEqual(common.request_remote_addr(), '127.0.0.1')
+
+    def test_request_remote_addr_raises(self):
+        """Returns None when reading the remote address raises."""
+
+        class RaisingRequest:
+            @property
+            def remote_addr(self):
+                raise RuntimeError('no request context')
+
+        fake_bottle = types.ModuleType('bottle')
+        fake_bottle.request = RaisingRequest()
+        with mock.patch.dict(sys.modules, {'bottle': fake_bottle}):
+            self.assertIsNone(common.request_remote_addr())
+
+    def test_request_remote_addr_non_string(self):
+        """Returns None when the remote address is not a string."""
+        fake_bottle = types.ModuleType('bottle')
+        fake_request = mock.MagicMock()
+        fake_request.remote_addr = None
+        fake_bottle.request = fake_request
+        with mock.patch.dict(sys.modules, {'bottle': fake_bottle}):
+            self.assertIsNone(common.request_remote_addr())
+
+    def test_request_is_loopback_true_values(self):
+        """Loopback IPs and localhost are recognised."""
+        for value in ('127.0.0.1', '127.5.5.5', '::1', 'localhost', 'LOCALHOST'):
+            self.assertTrue(common.request_is_loopback(value), msg=f'expected loopback: {value!r}')
+
+    def test_request_is_loopback_false_values(self):
+        """Non-loopback, empty, missing and unparseable values are rejected."""
+        for value in ('203.0.113.5', '', 'not-an-ip'):
+            self.assertFalse(common.request_is_loopback(value), msg=f'expected not loopback: {value!r}')
+        with mock.patch.object(common, 'request_remote_addr', return_value=None):
+            self.assertFalse(common.request_is_loopback(None))
+
+    def test_request_is_loopback_uses_request_remote_addr(self):
+        """Without an argument, the helper reads the live request."""
+        with mock.patch.object(common, 'request_remote_addr', return_value='127.0.0.1') as remote_addr:
+            self.assertTrue(common.request_is_loopback())
+        remote_addr.assert_called_once()
+
+    def test_request_bootstrap_token_import_fails(self):
+        """Returns None when bottle cannot be imported."""
+        with mock.patch.dict(sys.modules, {'bottle': None}):
+            self.assertIsNone(common.request_bootstrap_token())
+
+    def test_request_bootstrap_token_returns_value(self):
+        """Reads the token query param from a fake bottle request."""
+        fake_bottle = types.ModuleType('bottle')
+        fake_request = mock.MagicMock()
+        fake_request.query.get.return_value = 'boot'
+        fake_bottle.request = fake_request
+        with mock.patch.dict(sys.modules, {'bottle': fake_bottle}):
+            self.assertEqual(common.request_bootstrap_token(), 'boot')
+
+    def test_request_bootstrap_token_absent(self):
+        """Returns None when the query has no token."""
+        fake_bottle = types.ModuleType('bottle')
+        fake_request = mock.MagicMock()
+        fake_request.query.get.return_value = None
+        fake_bottle.request = fake_request
+        with mock.patch.dict(sys.modules, {'bottle': fake_bottle}):
+            self.assertIsNone(common.request_bootstrap_token())
+
+    def test_request_bootstrap_token_raises(self):
+        """Returns None when reading the query raises."""
+        fake_bottle = types.ModuleType('bottle')
+        fake_request = mock.MagicMock()
+        fake_request.query.get.side_effect = RuntimeError('no request context')
+        fake_bottle.request = fake_request
+        with mock.patch.dict(sys.modules, {'bottle': fake_bottle}):
+            self.assertIsNone(common.request_bootstrap_token())
+
+    def test_bootstrap_token_authorized_match(self):
+        """A matching bootstrap value authorizes."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_TOKEN_BOOTSTRAP': 'boot'}):
+            self.assertTrue(common.bootstrap_token_authorized('boot'))
+
+    def test_bootstrap_token_authorized_env_unset(self):
+        """An unset or empty bootstrap env var fails closed."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_TOKEN_BOOTSTRAP': ''}):
+            self.assertFalse(common.bootstrap_token_authorized('boot'))
+        with mock.patch.dict(os.environ):
+            os.environ.pop('TRUSTMEBRO_TOKEN_BOOTSTRAP', None)
+            self.assertFalse(common.bootstrap_token_authorized('boot'))
+
+    def test_bootstrap_token_authorized_no_provided(self):
+        """No provided value and no query token fails closed."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_TOKEN_BOOTSTRAP': 'boot'}), \
+             mock.patch.object(common, 'request_bootstrap_token', return_value=None):
+            self.assertFalse(common.bootstrap_token_authorized(None))
+
+    def test_bootstrap_token_authorized_mismatch(self):
+        """A mismatched bootstrap value is rejected."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_TOKEN_BOOTSTRAP': 'boot'}):
+            self.assertFalse(common.bootstrap_token_authorized('wrong'))
+
+    def test_bootstrap_token_authorized_reads_request(self):
+        """When provided is None, the request query value is used."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_TOKEN_BOOTSTRAP': 'boot'}), \
+             mock.patch.object(common, 'request_bootstrap_token', return_value='boot') as req:
+            self.assertTrue(common.bootstrap_token_authorized(None))
+        req.assert_called_once()
+
+    def test_page_token_allowed_loopback(self):
+        """A loopback remote address permits token injection."""
+        self.assertTrue(common.page_token_allowed(remote_addr='127.0.0.1'))
+
+    def test_page_token_allowed_bootstrap(self):
+        """A remote address is permitted when the bootstrap secret matches."""
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_TOKEN_BOOTSTRAP': 'boot'}):
+            self.assertTrue(common.page_token_allowed(remote_addr='203.0.113.5', bootstrap='boot'))
+
+    def test_page_token_allowed_neither(self):
+        """Neither a loopback origin nor a bootstrap secret denies injection."""
+        self.assertFalse(common.page_token_allowed(remote_addr='203.0.113.5'))
 
 
 class TestCommonPersistence(unittest.TestCase):
