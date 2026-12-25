@@ -18,7 +18,7 @@ def tx(txid, height, inputs, outputs, confirmations=3):
         'txid': txid,
         'block_height': height,
         'confirmations': confirmations,
-        'prime_input_address': min([a for a, v in inputs]) if inputs else None,
+        'prime_input_address': min([a for a, v in inputs if a], default=None),
         'inputs': [{'address': a, 'value': v, 'txid': 'aa', 'n': 0, 'script': '', 'sequence': 0}
                    for a, v in inputs],
         'outputs': [{'address': a, 'value': v, 'n': i, 'script': '', 'spent': None, 'op_return': op}
@@ -118,6 +118,68 @@ class TestFunding(unittest.TestCase):
         self.assertEqual([f['txid'] for f in funders], ['lender'])
         self.assertEqual(common.principal_sats(funders), 227351)
 
+    def test_single_input_funder_attribution(self):
+        """A single-input funding tx keeps its address and a one-entry contribution map."""
+        transactions = [
+            tx('seed', 100, [(OTHER, 10000)], [(ACCOUNT, 10000, None)], confirmations=10),
+            tx('announce', 101, [(ACCOUNT, 10000)], [(ACCOUNT, 7151, 'TMB1|01000|Qm1')], confirmations=9),
+            tx('lender', 102, [(OTHER, 227351)], [(ACCOUNT, 227351, None)], confirmations=8),
+        ]
+        funders = common.funding_transactions(ACCOUNT, transactions, announcement_txid='announce')
+        self.assertEqual(len(funders), 1)
+        self.assertEqual(funders[0]['address'], OTHER)
+        self.assertEqual(funders[0]['contributions'], {OTHER: 227351})
+        self.assertEqual(common.principal_sats(funders), 227351)
+
+    def test_multi_input_funder_splits_proportionally(self):
+        """A multi-input funding tx attributes value across input addresses."""
+        lender_a = 'bc1qlendera'
+        lender_b = 'bc1qlenderb'
+        transactions = [
+            tx('seed', 100, [(OTHER, 10000)], [(ACCOUNT, 10000, None)], confirmations=10),
+            tx('announce', 101, [(ACCOUNT, 10000)], [(ACCOUNT, 7151, 'TMB1|01000|Qm1')], confirmations=9),
+            tx('multi', 102, [(lender_a, 60000), (lender_b, 40000)], [(ACCOUNT, 100001, None)], confirmations=8),
+        ]
+        funders = common.funding_transactions(ACCOUNT, transactions, announcement_txid='announce')
+        self.assertEqual(len(funders), 1)
+        funder = funders[0]
+        self.assertIsNone(funder['address'])
+        self.assertEqual(funder['value'], 100001)
+        self.assertEqual(sum(funder['contributions'].values()), 100001)
+        # 60000/100000 of 100001 is 60000, 40000/100000 is 40000, remainder 1
+        # goes to the largest input address (lender_a).
+        self.assertEqual(funder['contributions'], {lender_a: 60001, lender_b: 40000})
+        outstanding = common.outstanding_by_lender(funders, bps=1000, paid={})
+        self.assertEqual(outstanding[lender_a], common.promised_sats(60001, 1000))
+        self.assertEqual(outstanding[lender_b], common.promised_sats(40000, 1000))
+
+    def test_unattributable_funding_omitted(self):
+        """Coinbase/unaddressed funding is omitted and does not inflate principal."""
+        transactions = [
+            tx('announce', 101, [(ACCOUNT, 10000)], [(ACCOUNT, 7151, 'TMB1|01000|Qm1')], confirmations=9),
+            tx('coinbase', 102, [(None, 1000)], [(ACCOUNT, 50000, None)], confirmations=8),
+            tx('noinputs', 103, [], [(ACCOUNT, 70000, None)], confirmations=7),
+        ]
+        funders = common.funding_transactions(ACCOUNT, transactions, announcement_txid='announce')
+        self.assertEqual(funders, [])
+        self.assertEqual(common.principal_sats(funders), 0)
+
+    def test_principal_excludes_unattributable_and_matches_outstanding(self):
+        """Attributable funding alone feeds principal and outstanding totals."""
+        transactions = [
+            tx('seed', 100, [(OTHER, 10000)], [(ACCOUNT, 10000, None)], confirmations=10),
+            tx('announce', 101, [(ACCOUNT, 10000)], [(ACCOUNT, 7151, 'TMB1|01000|Qm1')], confirmations=9),
+            tx('lender', 102, [(OTHER, 100000)], [(ACCOUNT, 100000, None)], confirmations=8),
+            tx('coinbase', 103, [(None, 1000)], [(ACCOUNT, 50000, None)], confirmations=7),
+        ]
+        funders = common.funding_transactions(ACCOUNT, transactions, announcement_txid='announce')
+        principal = common.principal_sats(funders)
+        self.assertEqual(principal, 100000)
+        self.assertEqual(
+            common.promised_sats(principal, 1000),
+            sum(common.outstanding_by_lender(funders, 1000, {}).values()),
+        )
+
 
 class TestPaidToLenders(unittest.TestCase):
     """Already-paid amounts are reconstructed from R's outgoing payouts."""
@@ -160,6 +222,17 @@ class TestOutstandingByLender(unittest.TestCase):
         funders = [{'address': 'bc1qlender1', 'value': 100000}]
         outstanding = common.outstanding_by_lender(funders, bps=1000, paid={'bc1qlender1': 110000})
         self.assertEqual(outstanding, {})
+
+    def test_funder_without_address_or_contributions_skipped(self):
+        """A funder with no address and no contributions is skipped, not a crash."""
+        funders = [
+            {'txid': 't1', 'address': 'bc1qlender1', 'value': 100000},
+            {'txid': 't2', 'address': None, 'value': 50000},
+        ]
+        with mock.patch.object(common.LOG, 'warning') as warn:
+            outstanding = common.outstanding_by_lender(funders, bps=1000, paid={})
+        self.assertEqual(outstanding, {'bc1qlender1': 110000})
+        warn.assert_called_once()
 
 
 class TestRunPayout(unittest.TestCase):
