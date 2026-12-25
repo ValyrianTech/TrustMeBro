@@ -854,6 +854,104 @@ class TestApiToken(unittest.TestCase):
         with mock.patch.dict(sys.modules, {'bottle': fake_bottle}):
             self.assertIsNone(common.signing_token_from_request())
 
+    def test_request_context_available_false_when_bottle_missing(self):
+        """Returns False when bottle cannot be imported."""
+        with mock.patch.dict(sys.modules, {'bottle': None}):
+            self.assertFalse(common.request_context_available())
+
+    def test_request_context_available_false_when_request_raises(self):
+        """Returns False when reading request.environ raises RuntimeError."""
+
+        class RaisingRequest:
+            @property
+            def environ(self):
+                raise RuntimeError('Request context not initialized.')
+
+        fake_bottle = types.ModuleType('bottle')
+        fake_bottle.request = RaisingRequest()
+        with mock.patch.dict(sys.modules, {'bottle': fake_bottle}):
+            self.assertFalse(common.request_context_available())
+
+    def test_request_context_available_false_for_synthetic_environ(self):
+        """Returns False for bottle's main-thread synthetic environ."""
+        fake_bottle = types.ModuleType('bottle')
+        fake_request = mock.MagicMock()
+        fake_request.environ = {'bottle.request': object()}
+        fake_bottle.request = fake_request
+        with mock.patch.dict(sys.modules, {'bottle': fake_bottle}):
+            self.assertFalse(common.request_context_available())
+
+    def test_request_context_available_false_non_mapping_environ(self):
+        """Returns False when request.environ is not mapping-like."""
+        fake_bottle = types.ModuleType('bottle')
+        fake_request = mock.MagicMock()
+        fake_request.environ = object()
+        fake_bottle.request = fake_request
+        with mock.patch.dict(sys.modules, {'bottle': fake_bottle}):
+            self.assertFalse(common.request_context_available())
+
+    def test_request_context_available_true_for_wsgi_environ(self):
+        """Returns True for a genuine WSGI environ with REQUEST_METHOD."""
+        fake_bottle = types.ModuleType('bottle')
+        fake_request = mock.MagicMock()
+        fake_request.environ = {'REQUEST_METHOD': 'POST'}
+        fake_bottle.request = fake_request
+        with mock.patch.dict(sys.modules, {'bottle': fake_bottle}):
+            self.assertTrue(common.request_context_available())
+
+    def test_signing_token_from_request_missing_context_logs(self):
+        """Logs a request-context diagnostic when the header is unreadable."""
+
+        class NoContextRequest:
+            def __init__(self):
+                self.headers = mock.MagicMock()
+                self.headers.get.return_value = None
+
+            @property
+            def environ(self):
+                raise RuntimeError('Request context not initialized.')
+
+        fake_bottle = types.ModuleType('bottle')
+        fake_bottle.request = NoContextRequest()
+        with mock.patch.dict(sys.modules, {'bottle': fake_bottle}), \
+             mock.patch.object(common, 'LOG') as log:
+            self.assertIsNone(common.signing_token_from_request())
+        log.warning.assert_called_once()
+        self.assertIn('request context', log.warning.call_args[0][0])
+
+    def test_signing_token_from_request_bottle_missing_logs(self):
+        """Logs a diagnostic and returns None when bottle is not importable."""
+        with mock.patch.dict(sys.modules, {'bottle': None}), \
+             mock.patch.object(common, 'LOG') as log:
+            self.assertIsNone(common.signing_token_from_request())
+        log.warning.assert_called_once()
+        self.assertIn('bottle is not importable', log.warning.call_args[0][0])
+
+    def test_signing_token_from_request_other_error_logs(self):
+        """Logs a diagnostic and returns None on a non-RuntimeError failure."""
+        fake_bottle = types.ModuleType('bottle')
+        fake_request = mock.MagicMock()
+        fake_request.headers.get.side_effect = ValueError('boom')
+        fake_bottle.request = fake_request
+        with mock.patch.dict(sys.modules, {'bottle': fake_bottle}), \
+             mock.patch.object(common, 'LOG') as log:
+            self.assertIsNone(common.signing_token_from_request())
+        log.warning.assert_called_once()
+        self.assertIn('reading the request header failed', log.warning.call_args[0][0])
+
+    def test_signing_token_from_request_absent_header_without_context_logs(self):
+        """Logs a diagnostic when the header is absent and no context exists."""
+        fake_bottle = types.ModuleType('bottle')
+        fake_request = mock.MagicMock()
+        fake_request.headers.get.return_value = None
+        fake_request.environ = {'bottle.request': object()}
+        fake_bottle.request = fake_request
+        with mock.patch.dict(sys.modules, {'bottle': fake_bottle}), \
+             mock.patch.object(common, 'LOG') as log:
+            self.assertIsNone(common.signing_token_from_request())
+        log.warning.assert_called_once()
+        self.assertIn('no active request context was found', log.warning.call_args[0][0])
+
 
 class TestNetworkSelection(unittest.TestCase):
     """The app reads the chain the wallet is configured for (testnet or mainnet)."""
@@ -1052,6 +1150,18 @@ class TestCreate(unittest.TestCase):
              mock.patch.object(common, 'load_env'):
             script.run()
         self.assertEqual(script.http_response, {'error': 'Unauthorized'})
+
+    def test_run_unauthorized_no_request_context_logs(self):
+        """A failing token gate logs when no request context is available."""
+        script = create_mod.TrustMeBroCreate(json={'action': 'prepare'})
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'), \
+             mock.patch.object(common, 'request_context_available', return_value=False), \
+             mock.patch.object(create_mod, 'LOG') as log:
+            script.run()
+        self.assertEqual(script.http_response, {'error': 'Unauthorized'})
+        log.error.assert_called_once()
+        self.assertIn('no active bottle request context', log.error.call_args[0][0])
 
     def test_prepare(self):
         """action=prepare derives a fresh address and a funding minimum."""
@@ -1557,6 +1667,18 @@ class TestRepayManual(unittest.TestCase):
             script.run()
         self.assertEqual(script.http_response, {'error': 'Unauthorized'})
 
+    def test_run_unauthorized_no_request_context_logs(self):
+        """A failing token gate logs when no request context is available."""
+        script = repay_manual_mod.TrustMeBroRepayManual(json={'address': ACCOUNT})
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'), \
+             mock.patch.object(common, 'request_context_available', return_value=False), \
+             mock.patch.object(repay_manual_mod, 'LOG') as log:
+            script.run()
+        self.assertEqual(script.http_response, {'error': 'Unauthorized'})
+        log.error.assert_called_once()
+        self.assertIn('no active bottle request context', log.error.call_args[0][0])
+
     def test_run_no_address(self):
         """A body without an address is rejected."""
         script = repay_manual_mod.TrustMeBroRepayManual(json={'token': 'test-token'})
@@ -1595,6 +1717,86 @@ class TestRepayManual(unittest.TestCase):
             script.run()
         self.assertEqual(script.http_response, {'status': 'paid'})
         self.assertEqual(payout.call_args[1]['loan_address'], ACCOUNT)
+
+
+class TestRequestContextDuringDispatch(unittest.TestCase):
+    """bottle.request is bound to the WSGI context while run() executes."""
+
+    def _dispatch(self, route_path, script_factory, body_bytes):
+        """Drive a bottle app through its WSGI interface in a fresh thread."""
+        import concurrent.futures
+        import io
+
+        import bottle
+
+        environ = {
+            'REQUEST_METHOD': 'POST',
+            'PATH_INFO': route_path,
+            'QUERY_STRING': '',
+            'CONTENT_TYPE': 'application/json',
+            'CONTENT_LENGTH': str(len(body_bytes)),
+            'HTTP_X_TRUSTMEBRO_TOKEN': 'test-token',
+            'wsgi.input': io.BytesIO(body_bytes),
+            'wsgi.errors': io.StringIO(),
+            'wsgi.url_scheme': 'http',
+            'SERVER_NAME': 'localhost',
+            'SERVER_PORT': '80',
+        }
+
+        captured = {}
+        app = bottle.Bottle()
+
+        def handler():
+            captured['request_context_available'] = common.request_context_available()
+            data = {**(bottle.request.json if isinstance(bottle.request.json, dict) else {}),
+                    **dict(bottle.request.query)}
+            script = script_factory(data)
+            script.run()
+            captured['http_response'] = script.http_response
+            return json.dumps(script.http_response)
+
+        app.route(route_path, method='POST', callback=handler)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(lambda: list(app(environ, lambda s, h: None))).result()
+
+        return captured
+
+    def test_create_run_sees_request_context(self):
+        """The create endpoint reads the token from the live WSGI context."""
+        body = json.dumps({'action': 'prepare'}).encode()
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'), \
+             mock.patch.object(common, 'LOANS_DIR', tmp), \
+             mock.patch.object(create_mod, 'get_address_from_wallet', return_value=ACCOUNT), \
+             mock.patch.object(create_mod, 'get_minimum_output_value', return_value=5000), \
+             mock.patch.object(common, 'make_qr_data_uri', return_value='data:image/png;base64,xxx'):
+            captured = self._dispatch(
+                '/spellbook/triggers/TrustMeBroCreate/post',
+                lambda data: create_mod.TrustMeBroCreate(json=data),
+                body,
+            )
+        self.assertTrue(captured['request_context_available'])
+        self.assertEqual(captured['http_response']['action'], 'prepare')
+        self.assertEqual(captured['http_response']['loan_address'], ACCOUNT)
+
+    def test_repay_manual_run_sees_request_context(self):
+        """The repay endpoint reads the token from the live WSGI context."""
+        body = json.dumps({'address': ACCOUNT}).encode()
+        sentinel = {'status': 'paid', 'sentinel': True}
+        with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
+             mock.patch.object(common, 'load_env'), \
+             mock.patch.object(repay_manual_mod, 'valid_address', return_value=True), \
+             mock.patch.object(common, 'load_loan_record', return_value={'address': ACCOUNT}), \
+             mock.patch.object(common, 'run_payout', return_value=sentinel):
+            captured = self._dispatch(
+                '/spellbook/triggers/TrustMeBroRepayManual/post',
+                lambda data: repay_manual_mod.TrustMeBroRepayManual(json=data),
+                body,
+            )
+        self.assertTrue(captured['request_context_available'])
+        self.assertEqual(captured['http_response'], sentinel)
 
 
 class TestPageReadMissing(unittest.TestCase):

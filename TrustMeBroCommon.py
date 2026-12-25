@@ -136,21 +136,83 @@ def api_token_authorized(data, token=None):
     return hmac.compare_digest(provided, expected)
 
 
+def request_context_available():
+    """True only when ``bottle.request`` is bound to a genuine WSGI request.
+
+    The write endpoints read the ``X-TrustMeBro-Token`` header off the live
+    bottle request, which is only meaningful while the spellbook server is
+    dispatching the script synchronously inside a bottle request handler.
+    Bottle can fail to expose a usable request in two distinct ways:
+
+    * In a worker thread with no bound request, reading ``request.environ``
+      raises ``RuntimeError('Request context not initialized.')``.
+    * In the main thread outside a request, ``request.environ`` falls back to
+      the synthetic ``{'bottle.request': request}`` mapping bottle installs at
+      import time, which has no ``REQUEST_METHOD`` key.
+
+    A genuine WSGI request always carries ``REQUEST_METHOD`` in its environ, so
+    this returns True only when ``environ`` is mapping-like (has a ``.get``) and
+    its ``REQUEST_METHOD`` value is a string.
+
+    :return: True only inside a real bottle request context
+    """
+    try:
+        from bottle import request
+    except Exception:  # noqa: BLE001 - bottle may not be installed in every host
+        return False
+
+    try:
+        environ = request.environ
+    except Exception:  # noqa: BLE001 - e.g. RuntimeError with no bound request
+        return False
+
+    if not hasattr(environ, 'get'):
+        return False
+    return isinstance(environ.get('REQUEST_METHOD'), str)
+
+
 def signing_token_from_request():
     """Best-effort read of the ``X-TrustMeBro-Token`` request header.
 
     The spellbook server constructs ``SpellbookScript`` with ``json`` set to the
     merged body+query data only; HTTP headers are not passed into the script, so
     this is a convenience for deployments where the bottle ``request`` is in
-    scope. It is defensive by design: any failure (bottle not importable, no
-    active request, header absent) returns None, so the write endpoints still
-    fail closed.
+    scope. It is defensive by design and fails closed: any failure returns None
+    so the write endpoints still reject the request.
+
+    Each failure mode is logged with a distinct diagnostic so a misconfigured
+    deployment is debuggable, and a missing request context is distinguished
+    from a simply absent header:
+
+    * bottle is not importable,
+    * no active request context (a ``RuntimeError`` while reading the header),
+    * any other failure while reading the header,
+    * the header is absent and no request context is available.
+
+    When the header is absent but a request context is present, this returns
+    None without an extra diagnostic, because an absent header is a normal
+    unauthorised request rather than a misconfiguration.
     """
     try:
         from bottle import request
-        return request.headers.get('X-TrustMeBro-Token')
-    except Exception:  # noqa: BLE001 - header access is best-effort; fail closed
+    except Exception:  # noqa: BLE001 - bottle may not be installed in every host
+        LOG.warning('Unable to read X-TrustMeBro-Token header: bottle is not importable')
         return None
+
+    try:
+        value = request.headers.get('X-TrustMeBro-Token')
+    except RuntimeError:
+        LOG.warning('Unable to read X-TrustMeBro-Token header: no active request context')
+        return None
+    except Exception:  # noqa: BLE001 - header access is best-effort; fail closed
+        LOG.warning('Unable to read X-TrustMeBro-Token header: reading the request header failed')
+        return None
+
+    if value is None and not request_context_available():
+        LOG.warning('Unable to read X-TrustMeBro-Token header: no active request context was found when reading the header')
+        return None
+
+    return value
 
 
 def request_remote_addr():

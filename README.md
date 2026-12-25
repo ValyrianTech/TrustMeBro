@@ -165,7 +165,11 @@ it in the operator's `.env` (which the app already loads):
 
 Requests must carry the token either as a `token` field in the JSON body or as
 the `X-TrustMeBro-Token` header. A request without it — or one made while the
-environment variable is unset — is rejected with `Unauthorized`.
+environment variable is unset — is rejected with `Unauthorized`. When the token
+gate fails because no active bottle request context is available (so the header
+cannot be read at all), the write endpoints log a distinct diagnostic to make
+that misconfiguration easy to spot; the request is still rejected exactly the
+same way.
 
 The borrower page is served by the same unauthenticated GET trigger as the
 read-only inspector, so it does **not** hand the shared token to arbitrary
