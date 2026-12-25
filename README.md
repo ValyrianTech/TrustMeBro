@@ -169,8 +169,8 @@ environment variable is unset — is rejected with `Unauthorized`.
 
 The borrower page injects the configured token into itself so the operator flow
 keeps working; it is still a write path and should only be exposed on a trusted
-network. The endpoints are otherwise unauthenticated and must only be exposed on
-a trusted network.
+network. The token is a single shared secret, not per-user authentication, so
+these endpoints should only be reachable on a trusted network.
 
 
 ## Running the tests
