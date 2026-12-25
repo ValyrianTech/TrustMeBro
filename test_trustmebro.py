@@ -707,7 +707,7 @@ class TestStatusQr(unittest.TestCase):
 class TestHostedListQr(unittest.TestCase):
     """The borrower's loan list carries a QR for each repayment address."""
 
-    def _list(self, repayment_address):
+    def _list(self, repayment_address, state='active'):
         """Build the mocked hosted loan list for a given repayment address."""
         from unittest import mock
 
@@ -718,6 +718,7 @@ class TestHostedListQr(unittest.TestCase):
             'bps': 1000,
             'cid': 'QmFirst',
             'repayment_address': repayment_address,
+            'state': state,
         }]
         with mock.patch.object(common, 'hosted_loans', return_value=records), \
              mock.patch.object(status_module, 'build_status', return_value={'found': True}):
@@ -733,6 +734,42 @@ class TestHostedListQr(unittest.TestCase):
         """A hosted loan without a repayment address has no QR."""
         entry = self._list(None)['loans'][0]
         self.assertIsNone(entry['repayment_address_qr'])
+
+    def test_hosted_list_active_state(self):
+        """An 'active' record surfaces state and is not flagged for reconciliation."""
+        payload = self._list(OTHER, state='active')
+        entry = payload['loans'][0]
+        self.assertEqual(entry['state'], 'active')
+        self.assertIs(entry['needs_reconciliation'], False)
+        self.assertEqual(payload['needs_reconciliation_count'], 0)
+
+    def test_hosted_list_needs_reconciliation(self):
+        """A 'needs_reconciliation' record is flagged and counted."""
+        payload = self._list(OTHER, state='needs_reconciliation')
+        entry = payload['loans'][0]
+        self.assertEqual(entry['state'], 'needs_reconciliation')
+        self.assertIs(entry['needs_reconciliation'], True)
+        self.assertEqual(payload['needs_reconciliation_count'], 1)
+
+    def test_hosted_list_legacy_record_without_state(self):
+        """A legacy record without a 'state' key yields None and is not flagged."""
+        from unittest import mock
+
+        import apps.TrustMeBro.TrustMeBroStatus as status_module
+        records = [{
+            'address': ACCOUNT,
+            'created_at': 1,
+            'bps': 1000,
+            'cid': 'QmFirst',
+            'repayment_address': OTHER,
+        }]
+        with mock.patch.object(common, 'hosted_loans', return_value=records), \
+             mock.patch.object(status_module, 'build_status', return_value={'found': True}):
+            payload = status_module.build_hosted_list()
+        entry = payload['loans'][0]
+        self.assertIsNone(entry['state'])
+        self.assertIs(entry['needs_reconciliation'], False)
+        self.assertEqual(payload['needs_reconciliation_count'], 0)
 
 
 class TestLoadEnv(unittest.TestCase):
@@ -1712,6 +1749,24 @@ class TestStatusBuilders(unittest.TestCase):
              mock.patch.object(common, 'latest_block', return_value={'block': {'height': 900001}}):
             result = status_mod.build_status(ACCOUNT, include_qr=False)
         self.assertTrue(result['status']['deadline_missed'])
+
+    def test_build_status_record_state(self):
+        """A hosted record's on-disk state is surfaced as record_state."""
+        with mock.patch.object(common, 'transactions', return_value={'transactions': _loan_transactions()}), \
+             mock.patch.object(common, 'repayment_address_for', return_value=None), \
+             mock.patch.object(common, 'load_loan_record', return_value={'state': 'needs_reconciliation'}), \
+             mock.patch.object(status_mod, '_loan_document', return_value=(None, 'unavailable')):
+            result = status_mod.build_status(ACCOUNT, include_qr=False)
+        self.assertEqual(result['record_state'], 'needs_reconciliation')
+
+    def test_build_status_record_state_none(self):
+        """A non-hosted loan reports record_state None."""
+        with mock.patch.object(common, 'transactions', return_value={'transactions': _loan_transactions()}), \
+             mock.patch.object(common, 'repayment_address_for', return_value=None), \
+             mock.patch.object(common, 'load_loan_record', return_value=None), \
+             mock.patch.object(status_mod, '_loan_document', return_value=(None, 'unavailable')):
+            result = status_mod.build_status(ACCOUNT, include_qr=False)
+        self.assertIsNone(result['record_state'])
 
     def test_build_funded_probe_error(self):
         """A utxo fetch failure returns funded=False with an error."""

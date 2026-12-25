@@ -310,6 +310,11 @@
     var badge = el('span', 'badge' + (st ? ' badge-' + st.state : ''), st ? st.label : 'Unknown');
     card.appendChild(badge);
 
+    if (entry.needs_reconciliation) {
+      card.appendChild(el('span', 'badge badge-needs_reconciliation', 'Needs reconciliation — repayment setup incomplete'));
+      card.appendChild(el('p', 'warn', 'Announcement is on chain but repayment setup did not finish. Reconcile this loan manually.'));
+    }
+
     if (entry.repayment_address) {
       card.appendChild(el('p', null, 'Repayment address: ' + entry.repayment_address));
     }
