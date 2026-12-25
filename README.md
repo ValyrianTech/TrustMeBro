@@ -21,6 +21,12 @@ carrying an OP_RETURN. Because the announcement is spent *from* `A`, it proves
 the borrower controls `A`'s key at announcement time.
 
 2. **Lend.** Anyone sends BTC to `A`. The total received is the principal.
+   When a lender's wallet spends several inputs, the funding transaction's value
+   is split across those input addresses proportionally by input value, so each
+   contributing address is repaid its share; funding with no attributable input
+   address (for example a coinbase) is not counted. This is a best-effort
+   attribution by on-chain input address — change addresses and exchanges are
+   not resolved.
 
 3. **Repay.** The borrower sends BTC (full, partial, any time) to the loan's
    **repayment address** `R`, shown on the loan's page. The app automatically

@@ -32,6 +32,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   trigger and the manual repay HTTP endpoint cannot both pass the
   `payout_pending` check and pay lenders twice. The lock file is deliberately
   never deleted, to avoid the classic lockfile replacement race.
+- **Multi-input funding is attributed to all lenders.**
+  `TrustMeBroCommon.funding_transactions` now splits a funding transaction's
+  value across its input addresses proportionally by input value, carrying a
+  per-lender `contributions` map, so a multi-input wallet's lenders each receive
+  their share instead of everything being attributed to a single
+  `prime_input_address`. A funding transaction with no attributable input
+  address (a coinbase or unaddressed inputs) is omitted from funding and does
+  not count toward principal.
 
 ### Added
 
