@@ -181,10 +181,24 @@ class TrustMeBroCreate(SpellbookScript):
         if not success or not action.txid:
             return self.exit_with_error('Broadcasting the announcement transaction failed')
 
-        repayment_address = get_address_from_wallet(account=BIP44_ACCOUNT, index=index + common.REPAYMENT_INDEX_OFFSET)
-        common.save_repayment_address(address, repayment_address)
-        self._arm_repayment(address, repayment_address, index)
+        # The announcement is now on-chain and cannot be undone. From here on the
+        # request must never abort: the broadcast txid has to reach disk before
+        # any step that can fail, otherwise an interruption leaves the chain
+        # announced but this instance with no loan record, no repayment address
+        # mapping and no repayment trigger, so lenders are never paid.
+        try:
+            repayment_address = get_address_from_wallet(
+                account=BIP44_ACCOUNT,
+                index=index + common.REPAYMENT_INDEX_OFFSET,
+            )
+        except Exception as ex:  # noqa: BLE001 - wallet derivation can fail many ways
+            LOG.critical(
+                f'Unable to derive the repayment address for loan {address} '
+                f'(announcement {action.txid}); persisting the record without one: {ex}'
+            )
+            repayment_address = None
 
+        trigger_id = f'TrustMeBroRepay_{index}'
         record = {
             'address': address,
             'bip44_index': index,
@@ -192,9 +206,27 @@ class TrustMeBroCreate(SpellbookScript):
             'bps': bps,
             'cid': cid,
             'repayment_address': repayment_address,
-            'repayment_trigger_id': f'TrustMeBroRepay_{index}',
+            'repayment_trigger_id': trigger_id,
             'created_at': int(time.time()),
+            'state': 'announcement_broadcast',
         }
+        # Persist the record carrying the txid FIRST, so the broadcast can never
+        # be lost even if the repayment setup below fails.
+        common.save_loan_record(record)
+
+        if repayment_address is not None:
+            try:
+                common.save_repayment_address(address, repayment_address)
+                self._arm_repayment(address, repayment_address, index)
+            except Exception as ex:  # noqa: BLE001 - cleanup must not lose the record
+                LOG.critical(
+                    f'Loan {address} was announced on-chain (txid {action.txid}) but '
+                    f'arming its repayment failed; reconcile manually: {ex}'
+                )
+
+        # The broadcast is durable and repayment setup is complete (or logged for
+        # manual reconciliation): finalise the record to the active state.
+        record['state'] = 'active'
         common.save_loan_record(record)
 
         self.http_response = {
