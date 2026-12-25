@@ -140,6 +140,7 @@ button:hover { filter: brightness(1.1); }
 .badge-partial { background: rgba(255, 200, 87, 0.18); color: var(--warn); }
 .badge-open    { background: rgba(154, 163, 178, 0.18); color: var(--muted); }
 .badge-unfunded { background: rgba(154, 163, 178, 0.18); color: var(--muted); }
+.badge-needs_reconciliation { background: rgba(255, 122, 122, 0.20); color: #ff8a8a; }
 
 .deadline-banner {
   background: rgba(255, 93, 108, 0.15);

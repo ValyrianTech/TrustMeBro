@@ -168,6 +168,7 @@ def build_status(address, include_qr=True):
         },
         'status': status,
         'hosted': record is not None,
+        'record_state': record.get('state') if record is not None else None,
     }
     if include_qr:
         result['address_qr'] = common.make_qr_data_uri(address)
@@ -219,12 +220,18 @@ def build_hosted_list():
             'interest_bps': record.get('bps'),
             'interest_percent': round((record.get('bps') or 0) / 100, 2),
             'cid': record.get('cid'),
+            'state': record.get('state'),
+            'needs_reconciliation': record.get('state') == 'needs_reconciliation',
             'repayment_address': record.get('repayment_address'),
             'repayment_address_qr': common.make_qr_data_uri(record.get('repayment_address')),
             'status': status,
         })
 
-    return {'loans': entries, 'count': len(entries)}
+    needs_reconciliation_count = sum(
+        1 for entry in entries if entry['needs_reconciliation']
+    )
+    return {'loans': entries, 'count': len(entries),
+            'needs_reconciliation_count': needs_reconciliation_count}
 
 
 def _repayment_history(repayment_address):
