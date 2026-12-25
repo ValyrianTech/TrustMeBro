@@ -214,6 +214,7 @@ class TrustMeBroCreate(SpellbookScript):
         # be lost even if the repayment setup below fails.
         common.save_loan_record(record)
 
+        repayment_setup_ok = False
         if repayment_address is not None:
             try:
                 common.save_repayment_address(address, repayment_address)
@@ -223,10 +224,13 @@ class TrustMeBroCreate(SpellbookScript):
                     f'Loan {address} was announced on-chain (txid {action.txid}) but '
                     f'arming its repayment failed; reconcile manually: {ex}'
                 )
+            else:
+                repayment_setup_ok = True
 
-        # The broadcast is durable and repayment setup is complete (or logged for
-        # manual reconciliation): finalise the record to the active state.
-        record['state'] = 'active'
+        # The broadcast is durable. The terminal state records whether repayment
+        # setup completed, so a partially set up loan remains identifiable on disk
+        # (for manual reconciliation) even after log rotation.
+        record['state'] = 'active' if repayment_setup_ok else 'needs_reconciliation'
         common.save_loan_record(record)
 
         self.http_response = {

@@ -38,8 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (with `state: 'announcement_broadcast'`), and the repayment derivation,
   address mapping and trigger arming are each guarded: a failure is logged as
   critical for manual reconciliation, but the record is still persisted and the
-  request still succeeds. The record is finalised to `state: 'active'` once
-  repayment setup completes.
+  request still succeeds. The record is finalised to `state: 'active'` when
+  repayment setup succeeds, and to `state: 'needs_reconciliation'` when it did
+  not (so partial loans remain identifiable on disk).
 - **Payout amount is sent as all available funds.** `TrustMeBroCommon.run_payout`
   now passes `amount = 0` to `SendTransactionAction` to send all available
   funds, which is what an under-funded or exactly-funded repayment needs: the

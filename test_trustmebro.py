@@ -1447,6 +1447,11 @@ class TestCreate(unittest.TestCase):
         def fake_address(account=None, index=None):
             return ACCOUNT if index == 1000 else OTHER
 
+        saved_states = []
+
+        def record_state(record):
+            saved_states.append(record['state'])
+
         with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
              mock.patch.object(common, 'load_env'), \
              mock.patch.object(create_mod, 'get_address_from_wallet', side_effect=fake_address), \
@@ -1454,7 +1459,7 @@ class TestCreate(unittest.TestCase):
              mock.patch.object(common, 'utxos', return_value={'utxos': [{'value': 10000}]}), \
              mock.patch.object(create_mod, 'get_action', return_value=action), \
              mock.patch.object(common, 'save_repayment_address', side_effect=Exception('boom')), \
-             mock.patch.object(common, 'save_loan_record') as save_record, \
+             mock.patch.object(common, 'save_loan_record', side_effect=record_state) as save_record, \
              mock.patch.object(script, '_arm_repayment') as arm, \
              mock.patch.object(common, 'make_qr_data_uri', return_value='data:image/png;base64,xxx'), \
              mock.patch.object(create_mod, 'LOG') as log:
@@ -1465,6 +1470,8 @@ class TestCreate(unittest.TestCase):
         self.assertTrue(any(r['announcement_txid'] == 'anntxid'
                             for r in (call[0][0] for call in save_record.call_args_list)))
         arm.assert_not_called()
+        self.assertEqual(save_record.call_args_list[-1][0][0]['state'], 'needs_reconciliation')
+        self.assertEqual(saved_states[0], 'announcement_broadcast')
         log.critical.assert_called()
         self.assertIn('anntxid', log.critical.call_args[0][0])
 
@@ -1484,6 +1491,11 @@ class TestCreate(unittest.TestCase):
         def fake_address(account=None, index=None):
             return ACCOUNT if index == 1000 else OTHER
 
+        saved_states = []
+
+        def record_state(record):
+            saved_states.append(record['state'])
+
         with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
              mock.patch.object(common, 'load_env'), \
              mock.patch.object(create_mod, 'get_address_from_wallet', side_effect=fake_address), \
@@ -1492,7 +1504,7 @@ class TestCreate(unittest.TestCase):
              mock.patch.object(create_mod, 'get_action', return_value=action), \
              mock.patch.object(common, 'save_repayment_address') as save_repay, \
              mock.patch.object(script, '_arm_repayment', side_effect=Exception('boom')), \
-             mock.patch.object(common, 'save_loan_record') as save_record, \
+             mock.patch.object(common, 'save_loan_record', side_effect=record_state) as save_record, \
              mock.patch.object(common, 'make_qr_data_uri', return_value='data:image/png;base64,xxx'), \
              mock.patch.object(create_mod, 'LOG') as log:
             script.run()
@@ -1502,6 +1514,8 @@ class TestCreate(unittest.TestCase):
         save_repay.assert_called_once_with(ACCOUNT, OTHER)
         self.assertTrue(any(r['announcement_txid'] == 'anntxid'
                             for r in (call[0][0] for call in save_record.call_args_list)))
+        self.assertEqual(save_record.call_args_list[-1][0][0]['state'], 'needs_reconciliation')
+        self.assertEqual(saved_states[0], 'announcement_broadcast')
         log.critical.assert_called()
         self.assertIn('anntxid', log.critical.call_args[0][0])
 
@@ -1523,6 +1537,11 @@ class TestCreate(unittest.TestCase):
                 return ACCOUNT
             raise RuntimeError('boom')
 
+        saved_states = []
+
+        def record_state(record):
+            saved_states.append(record['state'])
+
         with mock.patch.dict(os.environ, {'TRUSTMEBRO_API_TOKEN': 'test-token'}), \
              mock.patch.object(common, 'load_env'), \
              mock.patch.object(create_mod, 'get_address_from_wallet', side_effect=fake_address), \
@@ -1531,7 +1550,7 @@ class TestCreate(unittest.TestCase):
              mock.patch.object(create_mod, 'get_action', return_value=action), \
              mock.patch.object(common, 'save_repayment_address') as save_repay, \
              mock.patch.object(script, '_arm_repayment') as arm, \
-             mock.patch.object(common, 'save_loan_record') as save_record, \
+             mock.patch.object(common, 'save_loan_record', side_effect=record_state) as save_record, \
              mock.patch.object(common, 'make_qr_data_uri', return_value='data:image/png;base64,xxx'), \
              mock.patch.object(create_mod, 'LOG') as log:
             script.run()
@@ -1541,6 +1560,8 @@ class TestCreate(unittest.TestCase):
         self.assertIsNone(script.http_response['repayment_address'])
         self.assertTrue(any(r['announcement_txid'] == 'anntxid' and r['repayment_address'] is None
                             for r in (call[0][0] for call in save_record.call_args_list)))
+        self.assertEqual(save_record.call_args_list[-1][0][0]['state'], 'needs_reconciliation')
+        self.assertEqual(saved_states[0], 'announcement_broadcast')
         save_repay.assert_not_called()
         arm.assert_not_called()
         log.critical.assert_called()
