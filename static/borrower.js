@@ -26,20 +26,14 @@
   }
 
   function postJson(url, payload) {
-    var body = payload;
     var headers = { 'Content-Type': 'application/json', 'Accept': 'application/json' };
     if (API_TOKEN) {
-      if (typeof payload === 'object' && payload !== null && !Object.prototype.hasOwnProperty.call(payload, 'token')) {
-        body = {};
-        Object.keys(payload).forEach(function (k) { body[k] = payload[k]; });
-        body.token = API_TOKEN;
-      }
       headers['X-TrustMeBro-Token'] = API_TOKEN;
     }
     return fetch(url, {
       method: 'POST',
       headers: headers,
-      body: JSON.stringify(body)
+      body: JSON.stringify(payload)
     }).then(function (r) {
       return r.json().then(function (b) {
         if (!r.ok) { throw new Error(b && b.error ? b.error : 'Request failed'); }
