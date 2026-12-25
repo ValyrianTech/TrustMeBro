@@ -167,10 +167,20 @@ Requests must carry the token either as a `token` field in the JSON body or as
 the `X-TrustMeBro-Token` header. A request without it — or one made while the
 environment variable is unset — is rejected with `Unauthorized`.
 
-The borrower page injects the configured token into itself so the operator flow
-keeps working; it is still a write path and should only be exposed on a trusted
-network. The token is a single shared secret, not per-user authentication, so
-these endpoints should only be reachable on a trusted network.
+The borrower page is served by the same unauthenticated GET trigger as the
+read-only inspector, so it does **not** hand the shared token to arbitrary
+visitors. The token is injected into the page only for loopback requests
+(`127.0.0.1`, `::1`, or `localhost`), or when the optional
+`TRUSTMEBRO_TOKEN_BOOTSTRAP` secret is presented as a `token` query parameter:
+
+    TRUSTMEBRO_TOKEN_BOOTSTRAP=<optional bootstrap secret>
+
+Remote visitors always get the page *without* the token. The token gate on the
+POST endpoints is what actually protects writes: a client that does not know
+the secret cannot perform writes, and the page no longer hands the secret to
+anyone who can reach it. The token is a single shared secret, not per-user
+authentication, so these endpoints should only be reachable on a trusted
+network.
 
 
 ## Running the tests
