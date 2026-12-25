@@ -752,7 +752,7 @@ class TestHostedListQr(unittest.TestCase):
         self.assertEqual(payload['needs_reconciliation_count'], 1)
 
     def test_hosted_list_legacy_record_without_state(self):
-        """A legacy record without a 'state' key yields None and is not flagged."""
+        """A legacy record without a 'state' key is flagged and counted."""
         from unittest import mock
 
         import apps.TrustMeBro.TrustMeBroStatus as status_module
@@ -768,8 +768,16 @@ class TestHostedListQr(unittest.TestCase):
             payload = status_module.build_hosted_list()
         entry = payload['loans'][0]
         self.assertIsNone(entry['state'])
-        self.assertIs(entry['needs_reconciliation'], False)
-        self.assertEqual(payload['needs_reconciliation_count'], 0)
+        self.assertIs(entry['needs_reconciliation'], True)
+        self.assertEqual(payload['needs_reconciliation_count'], 1)
+
+    def test_hosted_list_announcement_broadcast_state(self):
+        """A record at the 'announcement_broadcast' state is flagged and counted."""
+        payload = self._list(OTHER, state='announcement_broadcast')
+        entry = payload['loans'][0]
+        self.assertEqual(entry['state'], 'announcement_broadcast')
+        self.assertIs(entry['needs_reconciliation'], True)
+        self.assertEqual(payload['needs_reconciliation_count'], 1)
 
 
 class TestLoadEnv(unittest.TestCase):
