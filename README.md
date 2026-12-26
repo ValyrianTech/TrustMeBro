@@ -30,7 +30,10 @@ the borrower controls `A`'s key at announcement time.
    beyond what is still owed stays at `R`. A partial repayment sends all
    available funds when they are at or below what is owed, otherwise it sends
    exactly the total still outstanding and the excess stays at `R` as change;
-   it never pays out more than what is owed. Automatic and manual payouts are
+   it never pays out more than what is owed. When `R` holds less than what is
+   owed, the distribution to lenders is scaled proportionally to the available
+   balance after reserving the transaction fee, so each lender still receives
+   their fair share of what actually arrived. Automatic and manual payouts are
    serialised per loan, so a loan cannot be paid out twice concurrently.
 
 4. **Observe.** Anyone can paste `A` into any instance of the app and see the
