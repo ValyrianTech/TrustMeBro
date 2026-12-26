@@ -47,8 +47,10 @@ REPAYMENT_INDEX_OFFSET = 500000
 
 # Fee-reserve estimation. A payout spends whatever UTXOs have arrived at R and
 # pays one output per lender, so the transaction size is estimated as a fixed
-# overhead, a couple of inputs, and 34 bytes per output, multiplied by the fee
-# rate. See fee_reserve below.
+# overhead, one input per spendable UTXO at R, and 34 bytes per output,
+# multiplied by the fee rate. The input count is sized from the actual number
+# of spendable UTXOs at R, with TX_ESTIMATED_INPUTS as the fallback when the
+# count is unknown. See fee_reserve below.
 DEFAULT_FEE_RATE_SAT_PER_BYTE = 1
 TX_SIZE_OVERHEAD_BYTES = 11
 TX_SIZE_PER_INPUT_BYTES = 148
@@ -887,16 +889,20 @@ def outstanding_by_lender(funders, bps, paid):
     return outstanding
 
 
-def fee_reserve(num_outputs, sat_per_byte=None):
+def fee_reserve(num_outputs, sat_per_byte=None, num_inputs=None):
     """Estimate the transaction fee, in satoshis, for a payout to ``num_outputs`` lenders.
 
     The estimate multiplies a rough transaction size by a satoshi-per-byte fee
     rate. The size is a fixed overhead (version, input and output counts,
-    locktime, segwit marker) plus a couple of estimated inputs
-    (``TX_SIZE_PER_INPUT_BYTES`` each) plus ``TX_SIZE_PER_OUTPUT_BYTES`` per
-    lender output. When ``sat_per_byte`` is None the current high-priority rate
-    is fetched via ``helpers.feehelpers.get_high_priority_fee``, falling back
-    to ``DEFAULT_FEE_RATE_SAT_PER_BYTE`` on ANY exception so a fee lookup or
+    locktime, segwit marker) plus one input (``TX_SIZE_PER_INPUT_BYTES`` each)
+    per input the payout is expected to spend, plus ``TX_SIZE_PER_OUTPUT_BYTES``
+    per lender output. Callers should pass the actual number of spendable UTXOs
+    at the repayment address R as ``num_inputs`` so the reserve is sized from
+    the real transaction inputs; the default of ``TX_ESTIMATED_INPUTS`` (2) is
+    only a fallback for callers that do not know the UTXO count. When
+    ``sat_per_byte`` is None the current high-priority rate is fetched via
+    ``helpers.feehelpers.get_high_priority_fee``, falling back to
+    ``DEFAULT_FEE_RATE_SAT_PER_BYTE`` on ANY exception so a fee lookup or
     network failure can never break a payout.
 
     A ``num_outputs`` of 0 (or negative) still returns the base reserve for the
@@ -905,6 +911,9 @@ def fee_reserve(num_outputs, sat_per_byte=None):
 
     :param num_outputs: number of lender outputs in the payout
     :param sat_per_byte: fee rate in satoshis per byte, or None to look it up
+    :param num_inputs: number of inputs the payout is expected to spend (the
+        number of spendable UTXOs at R), or None to use the conservative
+        default of ``TX_ESTIMATED_INPUTS``
     :return: the estimated fee reserve in satoshis (non-negative)
     """
     if sat_per_byte is None:
@@ -915,8 +924,13 @@ def fee_reserve(num_outputs, sat_per_byte=None):
         except Exception:  # noqa: BLE001 - a fee lookup failure must never break a payout
             sat_per_byte = DEFAULT_FEE_RATE_SAT_PER_BYTE
 
+    if num_inputs is None:
+        num_inputs = TX_ESTIMATED_INPUTS
+    else:
+        num_inputs = max(1, num_inputs)
+
     outputs = max(0, num_outputs)
-    size = TX_SIZE_OVERHEAD_BYTES + TX_ESTIMATED_INPUTS * TX_SIZE_PER_INPUT_BYTES + outputs * TX_SIZE_PER_OUTPUT_BYTES
+    size = TX_SIZE_OVERHEAD_BYTES + num_inputs * TX_SIZE_PER_INPUT_BYTES + outputs * TX_SIZE_PER_OUTPUT_BYTES
     reserve = int(size * sat_per_byte)
     return max(reserve, 0)
 
@@ -1020,7 +1034,7 @@ def run_payout(loan_address, transactions_fn, utxos_fn, get_action_fn, action_ty
 
         available = sum(int(utxo.get('value') or 0) for utxo in spendable)
 
-        reserve = fee_reserve(len(outstanding))
+        reserve = fee_reserve(len(outstanding), num_inputs=len(spendable))
         budget = available - reserve
 
         if available <= total_outstanding:
