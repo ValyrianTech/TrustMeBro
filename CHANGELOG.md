@@ -41,6 +41,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request still succeeds. The record is finalised to `state: 'active'` when
   repayment setup succeeds, and to `state: 'needs_reconciliation'` when it did
   not (so partial loans remain identifiable on disk).
+- **Under-funded payouts no longer promise more than what is available.**
+  `TrustMeBroCommon.run_payout` previously passed the full per-lender
+  outstanding amounts in `action.distribution` while setting `amount = 0`, which
+  relied on the framework treating the values as relative shares and ignored
+  the transaction fee, so distribution amounts could exceed available funds and
+  per-lender accounting could silently diverge. The payout now reserves an
+  estimated transaction fee (`fee_reserve`) and, when the repayment address `R`
+  holds at most the total still owed, pre-scales the distribution to
+  `available - fee_reserve` via `scale_distribution` (exact integer maths) so
+  the sum of the shares never exceeds what is actually on hand. When the scaled
+  distribution is empty (the balance is too small to pay even one lender a
+  non-zero amount after the reserve) the payout defers instead of broadcasting.
 - **Payout amount is sent as all available funds.** `TrustMeBroCommon.run_payout`
   now passes `amount = 0` to `SendTransactionAction` to send all available
   funds, which is what an under-funded or exactly-funded repayment needs: the
