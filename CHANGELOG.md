@@ -50,9 +50,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   estimated transaction fee (`fee_reserve`) and, when the repayment address `R`
   holds at most the total still owed, pre-scales the distribution to
   `available - fee_reserve` via `scale_distribution` (exact integer maths) so
-  the sum of the shares never exceeds what is actually on hand. When the scaled
-  distribution is empty (the balance is too small to pay even one lender a
-  non-zero amount after the reserve) the payout defers instead of broadcasting.
+  the sum of the shares never exceeds what is actually on hand. This also
+  changes the exactly-funded boundary (`available == total_outstanding`): on
+  `main` that case passed the full outstanding amounts to the distribution,
+  relying on the framework to treat them as shares and take the fee from the
+  outputs, whereas now it is pre-scaled to `available - fee_reserve`, so at
+  exact funding lenders receive slightly less than the full outstanding
+  schedule. When the scaled distribution is empty (the balance is too small to
+  pay even one lender a non-zero amount after the reserve) the payout defers
+  instead of broadcasting.
 - **Payout amount is sent as all available funds.** `TrustMeBroCommon.run_payout`
   now passes `amount = 0` to `SendTransactionAction` to send all available
   funds, which is what an under-funded or exactly-funded repayment needs: the

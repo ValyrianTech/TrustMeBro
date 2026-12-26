@@ -340,6 +340,60 @@ class TestRunPayout(unittest.TestCase):
         self.assertEqual(action.distribution, {lender: 110000})
         self.assertEqual(action.amount, 0)
 
+    def test_exact_equality_with_fee_reserve_deducts_fee(self):
+        """At exact funding, a non-zero fee reserve scales the distribution down."""
+        from unittest import mock
+
+        from action.actiontype import ActionType
+        from action.sendtransactionaction import TransactionType
+
+        loan = 'bc1qloan'
+        repay = 'bc1qrepay'
+        lender = 'bc1qlender'
+        borrower = 'bc1qborrower'
+
+        loan_txs = [
+            tx('seed', 100, [(borrower, 10000)], [(loan, 10000, None)], confirmations=10),
+            tx('announce', 101, [(loan, 10000)], [(loan, 7151, 'TMB1|01000|Qm1')], confirmations=9),
+            tx('lender', 102, [(lender, 100000)], [(loan, 100000, None)], confirmations=8),
+        ]
+
+        def transactions_fn(address):
+            """Return canned transactions for the requested address."""
+            return {'transactions': loan_txs if address == loan else []}
+
+        def utxos_fn(address, confirmations):
+            """Return canned UTXOs for the requested address."""
+            return {'utxos': [{'value': 110000}]}
+
+        action = mock.MagicMock()
+        action.txid = 'payouttxid'
+        action.run.return_value = True
+
+        with mock.patch.object(common, 'repayment_address_for', return_value=repay), \
+             mock.patch.object(common, 'payout_pending', return_value=False), \
+             mock.patch.object(common, 'fee_reserve', return_value=1000), \
+             mock.patch.object(common, 'load_loan_record', return_value={'bip44_index': 1000}):
+            result = common.run_payout(
+                loan_address=loan,
+                transactions_fn=transactions_fn,
+                utxos_fn=utxos_fn,
+                get_action_fn=lambda action_id, action_type: action,
+                action_types=(ActionType.SENDTRANSACTION, TransactionType.SEND2MANY),
+            )
+
+        self.assertEqual(result['status'], 'paid')
+        # 100000 principal + 10% interest = 110000 owed; available is exactly
+        # 110000, so this hits the available <= total_outstanding branch. On
+        # `main` the exactly-funded case used to pass the full 110000
+        # outstanding as the distribution (relying on the framework to take the
+        # fee from the outputs); now the distribution is pre-scaled to
+        # available - fee_reserve (110000 - 1000 = 109000), so the promised
+        # per-lender amount never exceeds what is on hand.
+        self.assertEqual(action.distribution, {lender: 109000})
+        self.assertLess(action.distribution[lender], 110000)
+        self.assertEqual(action.amount, 0)
+
     def test_caps_at_outstanding_and_returns_change(self):
         """The payout is capped at outstanding and excess is returned as change."""
         from unittest import mock
