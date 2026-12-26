@@ -162,6 +162,77 @@ class TestOutstandingByLender(unittest.TestCase):
         self.assertEqual(outstanding, {})
 
 
+class TestFeeReserve(unittest.TestCase):
+    """The fee reserve estimates a payout's transaction fee conservatively."""
+
+    def test_explicit_rate(self):
+        """An explicit sat_per_byte multiplies the estimated size."""
+        self.assertEqual(common.fee_reserve(2, sat_per_byte=3), 1125)
+
+    def test_zero_outputs_still_returns_base_reserve(self):
+        """A payout with zero outputs still reserves the overhead and inputs."""
+        self.assertEqual(common.fee_reserve(0, sat_per_byte=2), 614)
+
+    def test_negative_outputs_treated_as_zero(self):
+        """A negative output count falls back to the base reserve."""
+        self.assertEqual(common.fee_reserve(-1, sat_per_byte=2), 614)
+
+    def test_lookup_path(self):
+        """Without an explicit rate, the high-priority fee is looked up."""
+        from unittest import mock
+
+        with mock.patch('helpers.feehelpers.get_high_priority_fee', return_value=5):
+            self.assertEqual(common.fee_reserve(1), 1705)
+
+    def test_lookup_failure_falls_back_to_default(self):
+        """A fee lookup failure returns the default-rate reserve, never raising."""
+        from unittest import mock
+
+        with mock.patch('helpers.feehelpers.get_high_priority_fee', side_effect=ValueError('boom')):
+            self.assertEqual(common.fee_reserve(1), 341)
+
+    def test_never_negative(self):
+        """A negative rate still yields a non-negative reserve."""
+        self.assertEqual(common.fee_reserve(2, sat_per_byte=-1), 0)
+
+    def test_input_count_from_spendable_utxos(self):
+        """The input count is sized from the actual spendable UTXOs at R."""
+        self.assertEqual(common.fee_reserve(2, sat_per_byte=3, num_inputs=5), 2457)
+
+    def test_zero_inputs_clamped_to_one(self):
+        """A zero input count is clamped to one so a payout is always budgeted."""
+        self.assertEqual(common.fee_reserve(1, sat_per_byte=2, num_inputs=0), 386)
+
+
+class TestScaleDistribution(unittest.TestCase):
+    """Proportional scaling of a distribution to a budget, in integer maths."""
+
+    def test_budget_at_least_total_returns_unchanged(self):
+        """When the budget covers the whole total, the input is returned."""
+        outstanding = {'a': 100, 'b': 200}
+        self.assertEqual(common.scale_distribution(outstanding, 500), outstanding)
+
+    def test_proportional_scaling_uses_integer_maths(self):
+        """Scaling splits the budget proportionally with exact integer maths."""
+        self.assertEqual(common.scale_distribution({'a': 100, 'b': 200}, 150), {'a': 50, 'b': 100})
+
+    def test_zero_entries_are_dropped(self):
+        """Shares that round down to zero are omitted."""
+        self.assertEqual(common.scale_distribution({'a': 1, 'b': 100}, 50), {'b': 49})
+
+    def test_non_positive_budget_returns_empty(self):
+        """A non-positive budget distributes nothing."""
+        self.assertEqual(common.scale_distribution({'a': 100}, 0), {})
+
+    def test_empty_input_returns_empty(self):
+        """An empty distribution distributes nothing."""
+        self.assertEqual(common.scale_distribution({}, 100), {})
+
+    def test_zero_total_returns_empty(self):
+        """A distribution whose total is zero distributes nothing."""
+        self.assertEqual(common.scale_distribution({'a': 0, 'b': 0}, 100), {})
+
+
 class TestRunPayout(unittest.TestCase):
     """The payout pays lenders only, never the borrower's seed."""
 
@@ -197,6 +268,7 @@ class TestRunPayout(unittest.TestCase):
 
         with mock.patch.object(common, 'repayment_address_for', return_value=repay), \
              mock.patch.object(common, 'payout_pending', return_value=False), \
+             mock.patch.object(common, 'fee_reserve', return_value=1000), \
              mock.patch.object(common, 'load_loan_record', return_value={'bip44_index': 1000}):
             result = common.run_payout(
                 loan_address=loan,
@@ -209,10 +281,11 @@ class TestRunPayout(unittest.TestCase):
         self.assertEqual(result['status'], 'paid')
         # 227351 principal + 10% interest = 250086 owed; only 100000 available,
         # so the payout is under-funded: amount == 0 means "send all available",
-        # with the fee taken from the receiving outputs, and the distribution
-        # still records the full outstanding amount per lender.
-        self.assertEqual(action.distribution, {lender: 250086})
+        # and the distribution is scaled to available (100000) minus the fee
+        # reserve (1000), so the single lender receives 99000, not 250086.
+        self.assertEqual(action.distribution, {lender: 99000})
         self.assertEqual(action.amount, 0)
+        self.assertLessEqual(sum(action.distribution.values()), 100000)
         self.assertEqual(action.transaction_type, TransactionType.SEND2MANY)
         self.assertEqual(action.wallet_type, 'BIP44')
         self.assertEqual(action.bip44_account, 0)
@@ -250,6 +323,7 @@ class TestRunPayout(unittest.TestCase):
 
         with mock.patch.object(common, 'repayment_address_for', return_value=repay), \
              mock.patch.object(common, 'payout_pending', return_value=False), \
+             mock.patch.object(common, 'fee_reserve', return_value=0), \
              mock.patch.object(common, 'load_loan_record', return_value={'bip44_index': 1000}):
             result = common.run_payout(
                 loan_address=loan,
@@ -264,6 +338,60 @@ class TestRunPayout(unittest.TestCase):
         # 110000, so amount == 0 sends all of it (a specific 110000 would leave
         # no change output to absorb the fee and abort).
         self.assertEqual(action.distribution, {lender: 110000})
+        self.assertEqual(action.amount, 0)
+
+    def test_exact_equality_with_fee_reserve_deducts_fee(self):
+        """At exact funding, a non-zero fee reserve scales the distribution down."""
+        from unittest import mock
+
+        from action.actiontype import ActionType
+        from action.sendtransactionaction import TransactionType
+
+        loan = 'bc1qloan'
+        repay = 'bc1qrepay'
+        lender = 'bc1qlender'
+        borrower = 'bc1qborrower'
+
+        loan_txs = [
+            tx('seed', 100, [(borrower, 10000)], [(loan, 10000, None)], confirmations=10),
+            tx('announce', 101, [(loan, 10000)], [(loan, 7151, 'TMB1|01000|Qm1')], confirmations=9),
+            tx('lender', 102, [(lender, 100000)], [(loan, 100000, None)], confirmations=8),
+        ]
+
+        def transactions_fn(address):
+            """Return canned transactions for the requested address."""
+            return {'transactions': loan_txs if address == loan else []}
+
+        def utxos_fn(address, confirmations):
+            """Return canned UTXOs for the requested address."""
+            return {'utxos': [{'value': 110000}]}
+
+        action = mock.MagicMock()
+        action.txid = 'payouttxid'
+        action.run.return_value = True
+
+        with mock.patch.object(common, 'repayment_address_for', return_value=repay), \
+             mock.patch.object(common, 'payout_pending', return_value=False), \
+             mock.patch.object(common, 'fee_reserve', return_value=1000), \
+             mock.patch.object(common, 'load_loan_record', return_value={'bip44_index': 1000}):
+            result = common.run_payout(
+                loan_address=loan,
+                transactions_fn=transactions_fn,
+                utxos_fn=utxos_fn,
+                get_action_fn=lambda action_id, action_type: action,
+                action_types=(ActionType.SENDTRANSACTION, TransactionType.SEND2MANY),
+            )
+
+        self.assertEqual(result['status'], 'paid')
+        # 100000 principal + 10% interest = 110000 owed; available is exactly
+        # 110000, so this hits the available <= total_outstanding branch. On
+        # `main` the exactly-funded case used to pass the full 110000
+        # outstanding as the distribution (relying on the framework to take the
+        # fee from the outputs); now the distribution is pre-scaled to
+        # available - fee_reserve (110000 - 1000 = 109000), so the promised
+        # per-lender amount never exceeds what is on hand.
+        self.assertEqual(action.distribution, {lender: 109000})
+        self.assertLess(action.distribution[lender], 110000)
         self.assertEqual(action.amount, 0)
 
     def test_caps_at_outstanding_and_returns_change(self):
@@ -307,6 +435,7 @@ class TestRunPayout(unittest.TestCase):
 
         with mock.patch.object(common, 'repayment_address_for', return_value=repay), \
              mock.patch.object(common, 'payout_pending', return_value=False), \
+             mock.patch.object(common, 'fee_reserve', return_value=0), \
              mock.patch.object(common, 'load_loan_record', return_value={'bip44_index': 1000}):
             result = common.run_payout(
                 loan_address=loan,
@@ -416,6 +545,7 @@ class TestRunPayout(unittest.TestCase):
 
         with mock.patch.object(common, 'repayment_address_for', return_value=repay), \
              mock.patch.object(common, 'load_loan_record', return_value={'bip44_index': 1000}), \
+             mock.patch.object(common, 'fee_reserve', return_value=0), \
              mock.patch.object(common, 'loan_lock', return_value=FakeLock()):
             result = common.run_payout(
                 loan_address=loan,
@@ -427,6 +557,210 @@ class TestRunPayout(unittest.TestCase):
 
         self.assertEqual(result['status'], 'paid')
         self.assertEqual(events, ['enter', 'run', 'exit'])
+
+    def test_defers_when_budget_too_small(self):
+        """A balance too small to pay anyone after the reserve defers the payout."""
+        from unittest import mock
+
+        from action.actiontype import ActionType
+        from action.sendtransactionaction import TransactionType
+
+        loan = 'bc1qloan'
+        repay = 'bc1qrepay'
+        lender = 'bc1qlender'
+        borrower = 'bc1qborrower'
+
+        loan_txs = [
+            tx('seed', 100, [(borrower, 10000)], [(loan, 10000, None)], confirmations=10),
+            tx('announce', 101, [(loan, 10000)], [(loan, 7151, 'TMB1|01000|Qm1')], confirmations=9),
+            tx('lender', 102, [(lender, 100000)], [(loan, 100000, None)], confirmations=8),
+        ]
+
+        def transactions_fn(address):
+            """Return canned transactions for the requested address."""
+            return {'transactions': loan_txs if address == loan else []}
+
+        def utxos_fn(address, confirmations):
+            """Return canned UTXOs for the requested address."""
+            return {'utxos': [{'value': 1000}]}
+
+        action = mock.MagicMock()
+
+        with mock.patch.object(common, 'repayment_address_for', return_value=repay), \
+             mock.patch.object(common, 'payout_pending', return_value=False), \
+             mock.patch.object(common, 'fee_reserve', return_value=1000):
+            result = common.run_payout(
+                loan_address=loan,
+                transactions_fn=transactions_fn,
+                utxos_fn=utxos_fn,
+                get_action_fn=lambda action_id, action_type: action,
+                action_types=(ActionType.SENDTRANSACTION, TransactionType.SEND2MANY),
+            )
+
+        self.assertEqual(result, {'status': 'deferred', 'reason': 'available funds do not cover a payout after the transaction fee reserve'})
+        action.run.assert_not_called()
+
+    def test_multi_lender_underfunded_distribution_within_available(self):
+        """A multi-lender under-funded payout never exceeds available funds."""
+        from unittest import mock
+
+        from action.actiontype import ActionType
+        from action.sendtransactionaction import TransactionType
+
+        loan = 'bc1qloan'
+        repay = 'bc1qrepay'
+        lender1 = 'bc1qlender1'
+        lender2 = 'bc1qlender2'
+        borrower = 'bc1qborrower'
+
+        loan_txs = [
+            tx('seed', 100, [(borrower, 10000)], [(loan, 10000, None)], confirmations=10),
+            tx('announce', 101, [(loan, 10000)], [(loan, 7151, 'TMB1|01000|Qm1')], confirmations=9),
+            tx('lender1', 102, [(lender1, 100000)], [(loan, 100000, None)], confirmations=8),
+            tx('lender2', 103, [(lender2, 200000)], [(loan, 200000, None)], confirmations=7),
+        ]
+
+        def transactions_fn(address):
+            """Return canned transactions for the requested address."""
+            return {'transactions': loan_txs if address == loan else []}
+
+        def utxos_fn(address, confirmations):
+            """Return canned UTXOs for the requested address."""
+            return {'utxos': [{'value': 100000}]}
+
+        action = mock.MagicMock()
+        action.txid = 'payouttxid'
+        action.run.return_value = True
+
+        with mock.patch.object(common, 'repayment_address_for', return_value=repay), \
+             mock.patch.object(common, 'payout_pending', return_value=False), \
+             mock.patch.object(common, 'fee_reserve', return_value=1000), \
+             mock.patch.object(common, 'load_loan_record', return_value={'bip44_index': 1000}):
+            result = common.run_payout(
+                loan_address=loan,
+                transactions_fn=transactions_fn,
+                utxos_fn=utxos_fn,
+                get_action_fn=lambda action_id, action_type: action,
+                action_types=(ActionType.SENDTRANSACTION, TransactionType.SEND2MANY),
+            )
+
+        self.assertEqual(result['status'], 'paid')
+        self.assertEqual(action.amount, 0)
+        # lender1 owes 110000, lender2 owes 220000; the 99000 budget (100000
+        # available minus 1000 reserve) splits proportionally, never exceeding
+        # what is actually available.
+        self.assertEqual(action.distribution, {lender1: 33000, lender2: 66000})
+        self.assertLessEqual(sum(action.distribution.values()), 100000)
+
+    def test_passes_actual_utxo_count_to_fee_reserve(self):
+        """The fee reserve is sized from the actual spendable UTXO count at R."""
+        from unittest import mock
+
+        from action.actiontype import ActionType
+        from action.sendtransactionaction import TransactionType
+
+        loan = 'bc1qloan'
+        repay = 'bc1qrepay'
+        lender = 'bc1qlender'
+        borrower = 'bc1qborrower'
+
+        loan_txs = [
+            tx('seed', 100, [(borrower, 10000)], [(loan, 10000, None)], confirmations=10),
+            tx('announce', 101, [(loan, 10000)], [(loan, 7151, 'TMB1|01000|Qm1')], confirmations=9),
+            tx('lender', 102, [(lender, 100000)], [(loan, 100000, None)], confirmations=8),
+        ]
+
+        def transactions_fn(address):
+            """Return canned transactions for the requested address."""
+            return {'transactions': loan_txs if address == loan else []}
+
+        def utxos_fn(address, confirmations):
+            """Return two confirmed UTXOs at the repayment address."""
+            return {'utxos': [{'value': 50000}, {'value': 50000}]}
+
+        action = mock.MagicMock()
+        action.txid = 'payouttxid'
+        action.run.return_value = True
+
+        fee_reserve = mock.MagicMock(return_value=1000)
+        with mock.patch.object(common, 'repayment_address_for', return_value=repay), \
+             mock.patch.object(common, 'payout_pending', return_value=False), \
+             mock.patch.object(common, 'fee_reserve', fee_reserve), \
+             mock.patch.object(common, 'load_loan_record', return_value={'bip44_index': 1000}):
+            result = common.run_payout(
+                loan_address=loan,
+                transactions_fn=transactions_fn,
+                utxos_fn=utxos_fn,
+                get_action_fn=lambda action_id, action_type: action,
+                action_types=(ActionType.SENDTRANSACTION, TransactionType.SEND2MANY),
+            )
+
+        self.assertEqual(result['status'], 'paid')
+        # A single lender is outstanding and two UTXOs are spendable, so the
+        # reserve is sized from both: one output, two inputs.
+        fee_reserve.assert_called_once_with(1, num_inputs=2)
+
+    def test_real_fee_reserve_couples_outputs_to_outstanding_lenders(self):
+        """The real fee_reserve ties the emitted output count to the reserve."""
+        from unittest import mock
+
+        from action.actiontype import ActionType
+        from action.sendtransactionaction import TransactionType
+
+        loan = 'bc1qloan'
+        repay = 'bc1qrepay'
+        lender1 = 'bc1qlender1'
+        lender2 = 'bc1qlender2'
+        borrower = 'bc1qborrower'
+
+        loan_txs = [
+            tx('seed', 100, [(borrower, 10000)], [(loan, 10000, None)], confirmations=10),
+            tx('announce', 101, [(loan, 10000)], [(loan, 7151, 'TMB1|01000|Qm1')], confirmations=9),
+            tx('lender1', 102, [(lender1, 100000)], [(loan, 100000, None)], confirmations=8),
+            tx('lender2', 103, [(lender2, 100000)], [(loan, 100000, None)], confirmations=7),
+        ]
+
+        def transactions_fn(address):
+            """Return canned transactions for the requested address."""
+            return {'transactions': loan_txs if address == loan else []}
+
+        def utxos_fn(address, confirmations):
+            """Return a single confirmed UTXO at the repayment address."""
+            return {'utxos': [{'value': 50000}]}
+
+        action = mock.MagicMock()
+        action.txid = 'payouttxid'
+        action.run.return_value = True
+
+        with mock.patch.object(common, 'repayment_address_for', return_value=repay), \
+             mock.patch.object(common, 'payout_pending', return_value=False), \
+             mock.patch.object(common, 'load_loan_record', return_value={'bip44_index': 1000}), \
+             mock.patch('helpers.feehelpers.get_high_priority_fee', return_value=2):
+            result = common.run_payout(
+                loan_address=loan,
+                transactions_fn=transactions_fn,
+                utxos_fn=utxos_fn,
+                get_action_fn=lambda action_id, action_type: action,
+                action_types=(ActionType.SENDTRANSACTION, TransactionType.SEND2MANY),
+            )
+
+        self.assertEqual(result['status'], 'paid')
+        # Two outstanding lenders emit two outputs; the REAL fee_reserve (not
+        # patched here, only get_high_priority_fee is) sizes the estimated tx
+        # from len(outstanding): each extra lender adds TX_SIZE_PER_OUTPUT_BYTES
+        # (34) bytes, so the reserve grows with the number of emitted outputs.
+        self.assertEqual(len(action.distribution), 2)
+        outstanding = {lender1: 110000, lender2: 110000}
+        available = 50000
+        expected_reserve = common.fee_reserve(2, sat_per_byte=2, num_inputs=1)
+        self.assertEqual(expected_reserve, 454)
+        expected = common.scale_distribution(outstanding, available - expected_reserve)
+        self.assertEqual(action.distribution, expected)
+        self.assertEqual(action.distribution, {lender1: 24773, lender2: 24773})
+        self.assertGreater(
+            common.fee_reserve(2, sat_per_byte=2, num_inputs=1),
+            common.fee_reserve(1, sat_per_byte=2, num_inputs=1),
+        )
 
 
 class TestLoanLock(unittest.TestCase):
@@ -2644,6 +2978,7 @@ class TestRunPayoutBranches(unittest.TestCase):
             return {'transactions': _loan_transactions() if address == ACCOUNT else []}
         with mock.patch.object(common, 'repayment_address_for', return_value=OTHER), \
              mock.patch.object(common, 'payout_pending', return_value=False), \
+             mock.patch.object(common, 'fee_reserve', return_value=0), \
              mock.patch.object(common, 'load_loan_record', return_value=None):
             result = common.run_payout(ACCOUNT, transactions_fn, lambda a, c: {'utxos': [{'value': 1000}]}, mock.MagicMock(), ACTION_TYPES)
         self.assertEqual(result, {'status': 'error', 'reason': 'no wallet index for this loan address'})
@@ -2657,6 +2992,7 @@ class TestRunPayoutBranches(unittest.TestCase):
         action.txid = None
         with mock.patch.object(common, 'repayment_address_for', return_value=OTHER), \
              mock.patch.object(common, 'payout_pending', return_value=False), \
+             mock.patch.object(common, 'fee_reserve', return_value=0), \
              mock.patch.object(common, 'load_loan_record', return_value={'bip44_index': 1000}):
             result = common.run_payout(ACCOUNT, transactions_fn, lambda a, c: {'utxos': [{'value': 1000}]}, lambda action_id, action_type: action, ACTION_TYPES)
         self.assertEqual(result, {'status': 'error', 'reason': 'distribution transaction failed'})

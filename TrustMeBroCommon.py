@@ -45,6 +45,18 @@ WALLET_TYPE = 'BIP44'
 BIP44_ACCOUNT = 0
 REPAYMENT_INDEX_OFFSET = 500000
 
+# Fee-reserve estimation. A payout spends whatever UTXOs have arrived at R and
+# pays one output per lender, so the transaction size is estimated as a fixed
+# overhead, one input per spendable UTXO at R, and 34 bytes per output,
+# multiplied by the fee rate. The input count is sized from the actual number
+# of spendable UTXOs at R, with TX_ESTIMATED_INPUTS as the fallback when the
+# count is unknown. See fee_reserve below.
+DEFAULT_FEE_RATE_SAT_PER_BYTE = 1
+TX_SIZE_OVERHEAD_BYTES = 11
+TX_SIZE_PER_INPUT_BYTES = 148
+TX_SIZE_PER_OUTPUT_BYTES = 34
+TX_ESTIMATED_INPUTS = 2
+
 
 ENV_FILE = '/home/wouter/spellbook_data/.env'
 
@@ -877,6 +889,82 @@ def outstanding_by_lender(funders, bps, paid):
     return outstanding
 
 
+def fee_reserve(num_outputs, sat_per_byte=None, num_inputs=None):
+    """Estimate the transaction fee, in satoshis, for a payout to ``num_outputs`` lenders.
+
+    The estimate multiplies a rough transaction size by a satoshi-per-byte fee
+    rate. The size is a fixed overhead (version, input and output counts,
+    locktime, segwit marker) plus one input (``TX_SIZE_PER_INPUT_BYTES`` each)
+    per input the payout is expected to spend, plus ``TX_SIZE_PER_OUTPUT_BYTES``
+    per lender output. Callers should pass the actual number of spendable UTXOs
+    at the repayment address R as ``num_inputs`` so the reserve is sized from
+    the real transaction inputs; the default of ``TX_ESTIMATED_INPUTS`` (2) is
+    only a fallback for callers that do not know the UTXO count. When
+    ``sat_per_byte`` is None the current high-priority rate is fetched via
+    ``helpers.feehelpers.get_high_priority_fee``, falling back to
+    ``DEFAULT_FEE_RATE_SAT_PER_BYTE`` on ANY exception so a fee lookup or
+    network failure can never break a payout.
+
+    A ``num_outputs`` of 0 (or negative) still returns the base reserve for the
+    overhead and the estimated inputs, so the helper always yields a positive
+    reserve for a real payout. The result is never negative.
+
+    :param num_outputs: number of lender outputs in the payout
+    :param sat_per_byte: fee rate in satoshis per byte, or None to look it up
+    :param num_inputs: number of inputs the payout is expected to spend (the
+        number of spendable UTXOs at R), or None to use the conservative
+        default of ``TX_ESTIMATED_INPUTS``
+    :return: the estimated fee reserve in satoshis (non-negative)
+    """
+    if sat_per_byte is None:
+        try:
+            from helpers.feehelpers import get_high_priority_fee
+
+            sat_per_byte = get_high_priority_fee()
+        except Exception:  # noqa: BLE001 - a fee lookup failure must never break a payout
+            sat_per_byte = DEFAULT_FEE_RATE_SAT_PER_BYTE
+
+    if num_inputs is None:
+        num_inputs = TX_ESTIMATED_INPUTS
+    else:
+        num_inputs = max(1, num_inputs)
+
+    outputs = max(0, num_outputs)
+    size = TX_SIZE_OVERHEAD_BYTES + num_inputs * TX_SIZE_PER_INPUT_BYTES + outputs * TX_SIZE_PER_OUTPUT_BYTES
+    reserve = int(size * sat_per_byte)
+    return max(reserve, 0)
+
+
+def scale_distribution(outstanding, budget):
+    """Scale a distribution down to a budget, proportionally, in integer maths.
+
+    Used when a repayment is under-funded: the amount actually available (after
+    reserving the transaction fee) is split across lenders in proportion to
+    what they are still owed, without floats and without rounding up, so the
+    sum of the scaled shares never exceeds ``budget``.
+
+    :param outstanding: dict mapping lender address -> satoshis still owed
+    :param budget: total satoshis available to distribute
+    :return: a new dict with proportionally scaled shares (entries that round
+        down to zero are dropped), or {} when there is nothing to distribute
+    """
+    if budget <= 0 or not outstanding:
+        return {}
+
+    total = sum(outstanding.values())
+    if total <= 0:
+        return {}
+
+    if budget >= total:
+        return dict(outstanding)
+
+    return {
+        address: amount * budget // total
+        for address, amount in outstanding.items()
+        if amount * budget // total > 0
+    }
+
+
 def run_payout(loan_address, transactions_fn, utxos_fn, get_action_fn, action_types):
     """Distribute whatever has arrived at R back to the loan's funders.
 
@@ -885,6 +973,34 @@ def run_payout(loan_address, transactions_fn, utxos_fn, get_action_fn, action_ty
     those outstanding amounts, so a lender who was already repaid is not paid
     again, and any excess beyond what is still owed stays at R. The borrower's
     own seed (which only exists to carry the announcement) is not a lender.
+
+    The payout relies on the framework's Send2Many contract. With
+    ``amount == 0`` the framework sends all available funds: the values in
+    ``action.distribution`` are relative shares, normalised against their own
+    total and applied to the whole input value (minus the spellbook fee), and
+    the transaction fee is then subtracted from the receiving outputs, so there
+    is no change output to absorb it. Because the fee is taken from the lender
+    outputs in that mode, an under-funded payout pre-scales the distribution to
+    ``available - fee_reserve`` so the promised per-lender schedule never
+    exceeds what is actually available; the exact amounts the framework sends
+    may still be a few satoshis lower once the fee is split across the outputs.
+
+    When an under-funded (or exactly-funded) payout pre-scales the distribution
+    via ``scale_distribution``, every lender share is computed with integer
+    (floor) division as ``amount * budget // total``: shares always round DOWN,
+    never up, and any entry whose scaled share rounds down to zero is DROPPED
+    from the distribution entirely. The sum of the scaled shares therefore
+    never exceeds ``budget``, and because of that floor-rounding the total
+    actually distributed may be slightly less than ``budget`` (the leftover
+    remainder simply stays at R).
+
+    In the over-funded case (``available > total_outstanding``) the payout sends
+    exactly the outstanding total with a non-zero ``amount``, leaving the excess
+    (``available - total_outstanding``) at R as a change output, and it is that
+    change/excess which absorbs the transaction fee. The over-funded branch
+    does NOT pre-scale the distribution or reserve a fee and still relies on the
+    excess at R to cover the fee, so if the excess were ever smaller than the
+    fee the change output could be consumed.
 
     :param loan_address: the loan address A
     :param transactions_fn: callable(address) -> {'transactions': [...]}
@@ -934,11 +1050,26 @@ def run_payout(loan_address, transactions_fn, utxos_fn, get_action_fn, action_ty
             return {'status': 'settled', 'reason': 'all lenders are fully repaid'}
 
         available = sum(int(utxo.get('value') or 0) for utxo in spendable)
-        # amount == 0 means "send all available funds": a specific amount equal to
-        # the whole balance would leave no change output to absorb the transaction
-        # fee, so the framework aborts. Only when R holds more than is still owed
-        # do we send the exact outstanding amount and leave the excess as change.
-        amount = 0 if available <= total_outstanding else total_outstanding
+
+        reserve = fee_reserve(len(outstanding), num_inputs=len(spendable))
+        budget = available - reserve
+
+        if available <= total_outstanding:
+            # Under-funded or exactly funded: amount == 0 means "send all
+            # available funds". A specific amount equal to the whole balance
+            # would leave no change output to absorb the transaction fee, so the
+            # framework aborts. The distribution is pre-scaled to the budget
+            # (available minus the fee reserve) so the framework never promises
+            # more than what is actually on hand.
+            distribution = scale_distribution(outstanding, budget)
+            amount = 0
+            if not distribution:
+                return {'status': 'deferred', 'reason': 'available funds do not cover a payout after the transaction fee reserve'}
+        else:
+            # Over-funded: send exactly what is still owed and leave the excess
+            # at R as change, which absorbs the transaction fee.
+            distribution = dict(outstanding)
+            amount = total_outstanding
 
         record = load_loan_record(loan_address)
         if record is None or not isinstance(record.get('bip44_index'), int):
@@ -954,7 +1085,7 @@ def run_payout(loan_address, transactions_fn, utxos_fn, get_action_fn, action_ty
         action.bip44_account = BIP44_ACCOUNT
         action.bip44_index = record['bip44_index'] + REPAYMENT_INDEX_OFFSET
         action.amount = amount
-        action.distribution = outstanding
+        action.distribution = distribution
         action.utxo_confirmations = MIN_CONFIRMATIONS
 
         success = action.run()

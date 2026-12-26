@@ -30,7 +30,10 @@ the borrower controls `A`'s key at announcement time.
    beyond what is still owed stays at `R`. A partial repayment sends all
    available funds when they are at or below what is owed, otherwise it sends
    exactly the total still outstanding and the excess stays at `R` as change;
-   it never pays out more than what is owed. Automatic and manual payouts are
+   it never pays out more than what is owed. When `R` holds less than what is
+   owed, the distribution to lenders is scaled proportionally to the available
+   balance after reserving the transaction fee, so each lender still receives
+   their fair share of what actually arrived. Automatic and manual payouts are
    serialised per loan, so a loan cannot be paid out twice concurrently.
 
 4. **Observe.** Anyone can paste `A` into any instance of the app and see the
@@ -103,6 +106,14 @@ one thing on chain and another in prose.
   other than the shown repayment address, the app will not see it, and lenders
   will not be paid by the automatic distribution. Using `R` is the only path
   the app understands.
+- **A repayment too small to cover the fee is deferred, not broadcast.** A
+  payout reserves an estimated transaction fee before distributing, so if the
+  funds at `R` cannot cover that reserve plus at least one lender's share the
+  payout is deferred rather than broadcast; the funds stay at `R` and a later
+  repayment tops them up. The reserve is an estimate (a rough size model times
+  the current high-priority fee rate), so the exact amounts lenders receive
+  may be a few satoshis lower once the network fee is actually split across
+  the outputs.
 - **A loan whose instance is down still has its chain record.** Anyone can
   inspect the loan from another instance in read-only mode. Only the borrower's
   own instance can offer the repayment path (it knows `R`).

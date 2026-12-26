@@ -41,6 +41,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request still succeeds. The record is finalised to `state: 'active'` when
   repayment setup succeeds, and to `state: 'needs_reconciliation'` when it did
   not (so partial loans remain identifiable on disk).
+- **Under-funded payouts no longer promise more than what is available.**
+  `TrustMeBroCommon.run_payout` previously passed the full per-lender
+  outstanding amounts in `action.distribution` while setting `amount = 0`, which
+  relied on the framework treating the values as relative shares and ignored
+  the transaction fee, so distribution amounts could exceed available funds and
+  per-lender accounting could silently diverge. The payout now reserves an
+  estimated transaction fee (`fee_reserve`) and, when the repayment address `R`
+  holds at most the total still owed, pre-scales the distribution to
+  `available - fee_reserve` via `scale_distribution` (exact integer maths) so
+  the sum of the shares never exceeds what is actually on hand. This also
+  changes the exactly-funded boundary (`available == total_outstanding`): on
+  `main` that case passed the full outstanding amounts to the distribution,
+  relying on the framework to treat them as shares and take the fee from the
+  outputs, whereas now it is pre-scaled to `available - fee_reserve`, so at
+  exact funding lenders receive slightly less than the full outstanding
+  schedule. When the scaled distribution is empty (the balance is too small to
+  pay even one lender a non-zero amount after the reserve) the payout defers
+  instead of broadcasting.
 - **Payout amount is sent as all available funds.** `TrustMeBroCommon.run_payout`
   now passes `amount = 0` to `SendTransactionAction` to send all available
   funds, which is what an under-funded or exactly-funded repayment needs: the
@@ -80,6 +98,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `target-version = "py310"` config, so ruff no longer suggests the Python
   3.11-only `datetime.UTC` alias (UP017) on code that must stay compatible with
   Python 3.10.
+- **Fee-reserve and distribution-scaling helpers** in `TrustMeBroCommon`:
+  `fee_reserve(num_outputs, sat_per_byte=None, num_inputs=None)` estimates the
+  payout transaction fee (fixed overhead plus an input count sized from the
+  actual number of spendable UTXOs at the repayment address R — with a default
+  of two inputs when the count is unknown — plus 34 bytes per lender output,
+  multiplied by a satoshi-per-byte rate fetched from
+  `helpers.feehelpers.get_high_priority_fee` with a fallback to
+  `DEFAULT_FEE_RATE_SAT_PER_BYTE` on any failure — a fee lookup can never break
+  a payout), and `scale_distribution(outstanding, budget)` splits a budget
+  across lenders in proportion to what each is still owed using exact integer
+  maths, dropping shares that round down to zero and never exceeding the
+  budget. `run_payout` uses both to keep under-funded payouts solvent.
 - **Payout lock coverage.** The test suite gained a `TestLoanLock` class
   (covering lock file creation/reacquisition and lock release on exception)
   plus a test that the lock is held across the broadcast.
