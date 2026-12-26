@@ -93,9 +93,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   3.11-only `datetime.UTC` alias (UP017) on code that must stay compatible with
   Python 3.10.
 - **Fee-reserve and distribution-scaling helpers** in `TrustMeBroCommon`:
-  `fee_reserve(num_outputs, sat_per_byte=None)` estimates the payout
-  transaction fee (fixed overhead plus two estimated inputs plus 34 bytes per
-  lender output, multiplied by a satoshi-per-byte rate fetched from
+  `fee_reserve(num_outputs, sat_per_byte=None, num_inputs=None)` estimates the
+  payout transaction fee (fixed overhead plus an input count sized from the
+  actual number of spendable UTXOs at the repayment address R — with a default
+  of two inputs when the count is unknown — plus 34 bytes per lender output,
+  multiplied by a satoshi-per-byte rate fetched from
   `helpers.feehelpers.get_high_priority_fee` with a fallback to
   `DEFAULT_FEE_RATE_SAT_PER_BYTE` on any failure — a fee lookup can never break
   a payout), and `scale_distribution(outstanding, budget)` splits a budget
