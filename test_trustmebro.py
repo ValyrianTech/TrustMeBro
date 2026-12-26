@@ -700,6 +700,68 @@ class TestRunPayout(unittest.TestCase):
         # reserve is sized from both: one output, two inputs.
         fee_reserve.assert_called_once_with(1, num_inputs=2)
 
+    def test_real_fee_reserve_couples_outputs_to_outstanding_lenders(self):
+        """The real fee_reserve ties the emitted output count to the reserve."""
+        from unittest import mock
+
+        from action.actiontype import ActionType
+        from action.sendtransactionaction import TransactionType
+
+        loan = 'bc1qloan'
+        repay = 'bc1qrepay'
+        lender1 = 'bc1qlender1'
+        lender2 = 'bc1qlender2'
+        borrower = 'bc1qborrower'
+
+        loan_txs = [
+            tx('seed', 100, [(borrower, 10000)], [(loan, 10000, None)], confirmations=10),
+            tx('announce', 101, [(loan, 10000)], [(loan, 7151, 'TMB1|01000|Qm1')], confirmations=9),
+            tx('lender1', 102, [(lender1, 100000)], [(loan, 100000, None)], confirmations=8),
+            tx('lender2', 103, [(lender2, 100000)], [(loan, 100000, None)], confirmations=7),
+        ]
+
+        def transactions_fn(address):
+            """Return canned transactions for the requested address."""
+            return {'transactions': loan_txs if address == loan else []}
+
+        def utxos_fn(address, confirmations):
+            """Return a single confirmed UTXO at the repayment address."""
+            return {'utxos': [{'value': 50000}]}
+
+        action = mock.MagicMock()
+        action.txid = 'payouttxid'
+        action.run.return_value = True
+
+        with mock.patch.object(common, 'repayment_address_for', return_value=repay), \
+             mock.patch.object(common, 'payout_pending', return_value=False), \
+             mock.patch.object(common, 'load_loan_record', return_value={'bip44_index': 1000}), \
+             mock.patch('helpers.feehelpers.get_high_priority_fee', return_value=2):
+            result = common.run_payout(
+                loan_address=loan,
+                transactions_fn=transactions_fn,
+                utxos_fn=utxos_fn,
+                get_action_fn=lambda action_id, action_type: action,
+                action_types=(ActionType.SENDTRANSACTION, TransactionType.SEND2MANY),
+            )
+
+        self.assertEqual(result['status'], 'paid')
+        # Two outstanding lenders emit two outputs; the REAL fee_reserve (not
+        # patched here, only get_high_priority_fee is) sizes the estimated tx
+        # from len(outstanding): each extra lender adds TX_SIZE_PER_OUTPUT_BYTES
+        # (34) bytes, so the reserve grows with the number of emitted outputs.
+        self.assertEqual(len(action.distribution), 2)
+        outstanding = {lender1: 110000, lender2: 110000}
+        available = 50000
+        expected_reserve = common.fee_reserve(2, sat_per_byte=2, num_inputs=1)
+        self.assertEqual(expected_reserve, 454)
+        expected = common.scale_distribution(outstanding, available - expected_reserve)
+        self.assertEqual(action.distribution, expected)
+        self.assertEqual(action.distribution, {lender1: 24773, lender2: 24773})
+        self.assertGreater(
+            common.fee_reserve(2, sat_per_byte=2, num_inputs=1),
+            common.fee_reserve(1, sat_per_byte=2, num_inputs=1),
+        )
+
 
 class TestLoanLock(unittest.TestCase):
     """The cross-process payout lock coordinates triggers and HTTP endpoints."""
