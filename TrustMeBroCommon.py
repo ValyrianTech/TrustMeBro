@@ -985,6 +985,23 @@ def run_payout(loan_address, transactions_fn, utxos_fn, get_action_fn, action_ty
     exceeds what is actually available; the exact amounts the framework sends
     may still be a few satoshis lower once the fee is split across the outputs.
 
+    When an under-funded (or exactly-funded) payout pre-scales the distribution
+    via ``scale_distribution``, every lender share is computed with integer
+    (floor) division as ``amount * budget // total``: shares always round DOWN,
+    never up, and any entry whose scaled share rounds down to zero is DROPPED
+    from the distribution entirely. The sum of the scaled shares therefore
+    never exceeds ``budget``, and because of that floor-rounding the total
+    actually distributed may be slightly less than ``budget`` (the leftover
+    remainder simply stays at R).
+
+    In the over-funded case (``available > total_outstanding``) the payout sends
+    exactly the outstanding total with a non-zero ``amount``, leaving the excess
+    (``available - total_outstanding``) at R as a change output, and it is that
+    change/excess which absorbs the transaction fee. The over-funded branch
+    does NOT pre-scale the distribution or reserve a fee and still relies on the
+    excess at R to cover the fee, so if the excess were ever smaller than the
+    fee the change output could be consumed.
+
     :param loan_address: the loan address A
     :param transactions_fn: callable(address) -> {'transactions': [...]}
     :param utxos_fn: callable(address, confirmations) -> {'utxos': [...]}
