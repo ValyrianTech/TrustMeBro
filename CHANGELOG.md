@@ -92,6 +92,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `target-version = "py310"` config, so ruff no longer suggests the Python
   3.11-only `datetime.UTC` alias (UP017) on code that must stay compatible with
   Python 3.10.
+- **Fee-reserve and distribution-scaling helpers** in `TrustMeBroCommon`:
+  `fee_reserve(num_outputs, sat_per_byte=None)` estimates the payout
+  transaction fee (fixed overhead plus two estimated inputs plus 34 bytes per
+  lender output, multiplied by a satoshi-per-byte rate fetched from
+  `helpers.feehelpers.get_high_priority_fee` with a fallback to
+  `DEFAULT_FEE_RATE_SAT_PER_BYTE` on any failure — a fee lookup can never break
+  a payout), and `scale_distribution(outstanding, budget)` splits a budget
+  across lenders in proportion to what each is still owed using exact integer
+  maths, dropping shares that round down to zero and never exceeding the
+  budget. `run_payout` uses both to keep under-funded payouts solvent.
 - **Payout lock coverage.** The test suite gained a `TestLoanLock` class
   (covering lock file creation/reacquisition and lock release on exception)
   plus a test that the lock is held across the broadcast.
