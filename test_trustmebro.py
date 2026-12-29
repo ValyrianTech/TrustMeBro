@@ -336,10 +336,10 @@ class TestRunPayout(unittest.TestCase):
         self.assertEqual(result['status'], 'paid')
         # 100000 principal + 10% interest = 110000 owed; available is exactly
         # 110000 with a zero fee reserve, so the excess (0) does NOT strictly
-        # exceed the change-output-aware reserve (0) and the payout routes into
-        # the pre-scaling branch: amount == 0 sends all available funds
-        # (110000), which the framework applies as the single lender's share, so
-        # the lender still receives the full outstanding total of 110000.
+        # exceed the plain reserve (0) and the payout routes into the pre-scaling
+        # branch: amount == 0 sends all available funds (110000), which the
+        # framework applies as the single lender's share, so the lender still
+        # receives the full outstanding total of 110000.
         self.assertEqual(action.distribution, {lender: 110000})
         self.assertEqual(action.amount, 0)
 
@@ -494,14 +494,11 @@ class TestRunPayout(unittest.TestCase):
 
         self.assertEqual(result['status'], 'paid')
         # 100000 principal + 10% interest = 110000 owed; available is 111000, so
-        # the excess over outstanding (1000) equals the OLD reserve (1000). But
-        # the over-funded branch is gated by a change-output-aware reserve
-        # (fee_reserve(len(outstanding) + 1)); with fee_reserve mocked to a flat
-        # 1000 the over-funded reserve is also 1000, and an excess of exactly
-        # 1000 does NOT strictly exceed it, so the payout routes into the
-        # pre-scaling branch: amount == 0 and the distribution is scaled to
-        # available - reserve (111000 - 1000 = 110000), capped at
-        # total_outstanding (110000).
+        # the excess over outstanding (1000) equals the plain fee reserve (1000).
+        # An excess of exactly the reserve does NOT strictly exceed it, so the
+        # payout routes into the pre-scaling branch: amount == 0 and the
+        # distribution is scaled to available - reserve (111000 - 1000 = 110000),
+        # capped at total_outstanding (110000).
         self.assertEqual(action.amount, 0)
         self.assertEqual(action.distribution, {lender: 110000})
 
@@ -807,17 +804,16 @@ class TestRunPayout(unittest.TestCase):
             )
 
         self.assertEqual(result['status'], 'paid')
-        # A single lender is outstanding and two UTXOs are spendable, so both
-        # reserves are sized from the two inputs: the pre-scaling reserve for
-        # one lender output, and the over-funded reserve for one lender output
-        # plus the change output back to R (len(outstanding) + 1 = 2 outputs).
+        # A single lender is outstanding and two UTXOs are spendable, so the
+        # plain fee reserve is sized from the two inputs for the one lender
+        # output. There is no second, change-output-aware reserve any more: the
+        # over-funded branch is gated by the same plain reserve.
         fee_reserve.assert_has_calls([
             mock.call(1, num_inputs=2),
-            mock.call(2, num_inputs=2),
         ])
 
-    def test_overfunded_reserve_accounts_for_change_output(self):
-        """The over-funded branch reserves the change output's own fee cost."""
+    def test_specific_amount_branch_gated_by_plain_reserve(self):
+        """The specific-amount branch is taken once the excess exceeds the plain reserve."""
         from unittest import mock
 
         from action.actiontype import ActionType
@@ -838,15 +834,14 @@ class TestRunPayout(unittest.TestCase):
             """Return canned transactions for the requested address."""
             return {'transactions': loan_txs if address == loan else []}
 
-        # 100000 principal + 10% interest = 110000 owed. The pre-scaling reserve
-        # (no change output) is 1000 sats for the single lender output, while the
-        # over-funded reserve is sized for len(outstanding) + 1 = 2 outputs (the
-        # change output back to R) and returns 1034 sats. An excess over the
-        # outstanding total must STRICTLY exceed 1034 to take the over-funded
-        # branch; an excess of 1000 or 1034 routes into the pre-scaling path.
+        # 100000 principal + 10% interest = 110000 owed. The plain fee reserve
+        # (no change output) is 1000 sats for the single lender output. An excess
+        # over the outstanding total must STRICTLY exceed 1000 to take the
+        # specific-amount (over-funded) branch; an excess of at most 1000 routes
+        # into the pre-scaling amount == 0 path.
         cases = [
             (111000, 0, {lender: 110000}),
-            (111034, 0, {lender: 110000}),
+            (111034, 110000, {lender: 110000}),
             (111035, 110000, {lender: 110000}),
         ]
 
@@ -862,7 +857,7 @@ class TestRunPayout(unittest.TestCase):
 
                 with mock.patch.object(common, 'repayment_address_for', return_value=repay), \
                      mock.patch.object(common, 'payout_pending', return_value=False), \
-                     mock.patch.object(common, 'fee_reserve', side_effect=[1000, 1034]), \
+                     mock.patch.object(common, 'fee_reserve', return_value=1000), \
                      mock.patch.object(common, 'load_loan_record', return_value={'bip44_index': 1000}):
                     result = common.run_payout(
                         loan_address=loan,
@@ -875,6 +870,84 @@ class TestRunPayout(unittest.TestCase):
                 self.assertEqual(result['status'], 'paid')
                 self.assertEqual(action.amount, expected_amount)
                 self.assertEqual(action.distribution, expected_distribution)
+
+    def test_overpay_band_now_takes_specific_amount_branch(self):
+        """The reserve < excess <= overfunded_reserve band never over-sends."""
+        from unittest import mock
+
+        from action.actiontype import ActionType
+        from action.sendtransactionaction import TransactionType
+
+        loan = 'bc1qloan'
+        repay = 'bc1qrepay'
+        lender = 'bc1qlender'
+        borrower = 'bc1qborrower'
+
+        loan_txs = [
+            tx('seed', 100, [(borrower, 10000)], [(loan, 10000, None)], confirmations=10),
+            tx('announce', 101, [(loan, 10000)], [(loan, 7151, 'TMB1|01000|Qm1')], confirmations=9),
+            tx('lender', 102, [(lender, 100000)], [(loan, 100000, None)], confirmations=8),
+        ]
+
+        def transactions_fn(address):
+            """Return canned transactions for the requested address."""
+            return {'transactions': loan_txs if address == loan else []}
+
+        # One lender is owed 110000 (100000 principal + 10% interest). With one
+        # spendable UTXO and get_high_priority_fee patched to 2 sat/byte, the
+        # REAL reserves are:
+        #   reserve            = fee_reserve(1, sat_per_byte=2, num_inputs=1) = 386
+        #   overfunded_reserve = fee_reserve(2, sat_per_byte=2, num_inputs=1) = 454
+        # so the over-pay band (reserve < excess <= overfunded_reserve) is
+        # available in 110387 .. 110454. The new gate routes any excess strictly
+        # greater than the plain reserve into the specific-amount branch, so that
+        # band sends exactly 110000 instead of available - fee (up to 68 sats
+        # more than owed).
+
+        def run(available):
+            """Run a payout for a single-UTXO repayment of ``available`` sats."""
+            action = mock.MagicMock()
+            action.txid = 'payouttxid'
+            action.run.return_value = True
+
+            def utxos_fn(address, confirmations):
+                """Return a single confirmed UTXO at the repayment address."""
+                return {'utxos': [{'value': available}]}
+
+            with mock.patch.object(common, 'repayment_address_for', return_value=repay), \
+                 mock.patch.object(common, 'payout_pending', return_value=False), \
+                 mock.patch.object(common, 'load_loan_record', return_value={'bip44_index': 1000}), \
+                 mock.patch('helpers.feehelpers.get_high_priority_fee', return_value=2):
+                result = common.run_payout(
+                    loan_address=loan,
+                    transactions_fn=transactions_fn,
+                    utxos_fn=utxos_fn,
+                    get_action_fn=lambda action_id, action_type: action,
+                    action_types=(ActionType.SENDTRANSACTION, TransactionType.SEND2MANY),
+                )
+            return result, action
+
+        for available in range(110387, 110455):
+            with self.subTest(available=available):
+                result, action = run(available)
+                self.assertEqual(result['status'], 'paid')
+                self.assertEqual(action.amount, 110000)
+                self.assertEqual(action.distribution, {lender: 110000})
+                self.assertLessEqual(sum(action.distribution.values()), 110000)
+
+        # At or below total_outstanding + reserve (110386) the payout still
+        # pre-scales with amount == 0 (excess <= reserve).
+        result, action = run(110386)
+        self.assertEqual(result['status'], 'paid')
+        self.assertEqual(action.amount, 0)
+        self.assertEqual(action.distribution, {lender: 110000})
+
+        # Above the old overfunded_reserve (110455) the specific-amount branch
+        # is taken as before.
+        result, action = run(110455)
+        self.assertEqual(result['status'], 'paid')
+        self.assertEqual(action.amount, 110000)
+        self.assertEqual(action.distribution, {lender: 110000})
 
     def test_real_fee_reserve_couples_outputs_to_outstanding_lenders(self):
         """The real fee_reserve ties the emitted output count to the reserve."""
