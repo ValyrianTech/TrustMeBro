@@ -949,6 +949,81 @@ class TestRunPayout(unittest.TestCase):
         self.assertEqual(action.amount, 110000)
         self.assertEqual(action.distribution, {lender: 110000})
 
+    def test_real_fee_reserve_band_never_overpays_outstanding(self):
+        """The real fee_reserve never lets the reserve < excess <= overfunded_reserve band over-send.
+
+        Unlike the tests above, this test does NOT patch ``common.fee_reserve``:
+        the REAL helper runs, with only ``helpers.feehelpers.get_high_priority_fee``
+        patched to 2 sat/byte so the two reserves are deterministic.
+
+        One lender is owed 110000 (100000 principal + 10% interest at 1000 bps).
+        With a single spendable UTXO the real reserves are:
+
+            reserve            = common.fee_reserve(1, sat_per_byte=2, num_inputs=1) = 386
+            overfunded_reserve = common.fee_reserve(2, sat_per_byte=2, num_inputs=1) = 454
+
+        so the over-pay band (reserve < excess <= overfunded_reserve) covers the
+        available values in 110387 .. 110454. For every value in that band the
+        payout must route into the specific-amount branch and send exactly the
+        outstanding total to the lender, and the total actually sent must never
+        exceed total_outstanding.
+        """
+        from unittest import mock
+
+        from action.actiontype import ActionType
+        from action.sendtransactionaction import TransactionType
+
+        loan = 'bc1qloan'
+        repay = 'bc1qrepay'
+        lender = 'bc1qlender'
+        borrower = 'bc1qborrower'
+
+        loan_txs = [
+            tx('seed', 100, [(borrower, 10000)], [(loan, 10000, None)], confirmations=10),
+            tx('announce', 101, [(loan, 10000)], [(loan, 7151, 'TMB1|01000|Qm1')], confirmations=9),
+            tx('lender', 102, [(lender, 100000)], [(loan, 100000, None)], confirmations=8),
+        ]
+
+        def transactions_fn(address):
+            """Return canned transactions for the requested address."""
+            return {'transactions': loan_txs if address == loan else []}
+
+        def run(available):
+            """Run a payout for a single-UTXO repayment of ``available`` sats."""
+            action = mock.MagicMock()
+            action.txid = 'payouttxid'
+            action.run.return_value = True
+
+            def utxos_fn(address, confirmations):
+                """Return a single confirmed UTXO at the repayment address."""
+                return {'utxos': [{'value': available}]}
+
+            with mock.patch.object(common, 'repayment_address_for', return_value=repay), \
+                 mock.patch.object(common, 'payout_pending', return_value=False), \
+                 mock.patch.object(common, 'load_loan_record', return_value={'bip44_index': 1000}), \
+                 mock.patch('helpers.feehelpers.get_high_priority_fee', return_value=2):
+                result = common.run_payout(
+                    loan_address=loan,
+                    transactions_fn=transactions_fn,
+                    utxos_fn=utxos_fn,
+                    get_action_fn=lambda action_id, action_type: action,
+                    action_types=(ActionType.SENDTRANSACTION, TransactionType.SEND2MANY),
+                )
+            return result, action
+
+        reserve = common.fee_reserve(1, sat_per_byte=2, num_inputs=1)
+        overfunded_reserve = common.fee_reserve(2, sat_per_byte=2, num_inputs=1)
+        self.assertEqual(reserve, 386)
+        self.assertEqual(overfunded_reserve, 454)
+
+        for available in range(110000 + reserve + 1, 110000 + overfunded_reserve + 1):
+            with self.subTest(available=available):
+                result, action = run(available)
+                self.assertEqual(result['status'], 'paid')
+                self.assertEqual(action.amount, 110000)
+                self.assertEqual(action.distribution, {lender: 110000})
+                self.assertLessEqual(sum(action.distribution.values()), 110000)
+
     def test_real_fee_reserve_couples_outputs_to_outstanding_lenders(self):
         """The real fee_reserve ties the emitted output count to the reserve."""
         from unittest import mock
