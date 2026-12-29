@@ -292,7 +292,7 @@ class TestRunPayout(unittest.TestCase):
         self.assertEqual(action.bip44_index, 1000 + common.REPAYMENT_INDEX_OFFSET)
 
     def test_exact_equality_amount(self):
-        """When available equals outstanding, the full amount is sent as all funds."""
+        """When available equals outstanding with no fee reserve, the exact amount is sent."""
         from unittest import mock
 
         from action.actiontype import ActionType
@@ -335,10 +335,11 @@ class TestRunPayout(unittest.TestCase):
 
         self.assertEqual(result['status'], 'paid')
         # 100000 principal + 10% interest = 110000 owed; available is exactly
-        # 110000, so amount == 0 sends all of it (a specific 110000 would leave
-        # no change output to absorb the fee and abort).
+        # 110000 with a zero fee reserve, so the excess (0) is at least the
+        # reserve (0) and the payout routes into the over-funded branch: the
+        # lender is paid the exact outstanding total of 110000.
         self.assertEqual(action.distribution, {lender: 110000})
-        self.assertEqual(action.amount, 0)
+        self.assertEqual(action.amount, 110000)
 
     def test_exact_equality_with_fee_reserve_deducts_fee(self):
         """At exact funding, a non-zero fee reserve scales the distribution down."""
@@ -447,6 +448,58 @@ class TestRunPayout(unittest.TestCase):
         self.assertEqual(action.amount, 0)
         self.assertLessEqual(sum(action.distribution.values()), 110001 - 1000)
         self.assertGreaterEqual(110001 - sum(action.distribution.values()), 1000)
+
+    def test_excess_equal_to_reserve_sends_exact_outstanding(self):
+        """When the excess equals the fee reserve, the lender is paid exactly what is owed."""
+        from unittest import mock
+
+        from action.actiontype import ActionType
+        from action.sendtransactionaction import TransactionType
+
+        loan = 'bc1qloan'
+        repay = 'bc1qrepay'
+        lender = 'bc1qlender'
+        borrower = 'bc1qborrower'
+
+        loan_txs = [
+            tx('seed', 100, [(borrower, 10000)], [(loan, 10000, None)], confirmations=10),
+            tx('announce', 101, [(loan, 10000)], [(loan, 7151, 'TMB1|01000|Qm1')], confirmations=9),
+            tx('lender', 102, [(lender, 100000)], [(loan, 100000, None)], confirmations=8),
+        ]
+
+        def transactions_fn(address):
+            """Return canned transactions for the requested address."""
+            return {'transactions': loan_txs if address == loan else []}
+
+        def utxos_fn(address, confirmations):
+            """Return canned UTXOs for the requested address."""
+            return {'utxos': [{'value': 111000}]}
+
+        action = mock.MagicMock()
+        action.txid = 'payouttxid'
+        action.run.return_value = True
+
+        with mock.patch.object(common, 'repayment_address_for', return_value=repay), \
+             mock.patch.object(common, 'payout_pending', return_value=False), \
+             mock.patch.object(common, 'fee_reserve', return_value=1000), \
+             mock.patch.object(common, 'load_loan_record', return_value={'bip44_index': 1000}):
+            result = common.run_payout(
+                loan_address=loan,
+                transactions_fn=transactions_fn,
+                utxos_fn=utxos_fn,
+                get_action_fn=lambda action_id, action_type: action,
+                action_types=(ActionType.SENDTRANSACTION, TransactionType.SEND2MANY),
+            )
+
+        self.assertEqual(result['status'], 'paid')
+        # 100000 principal + 10% interest = 110000 owed; available is 111000,
+        # so the excess over outstanding (1000) equals the fee reserve (1000)
+        # exactly. This must route into the over-funded branch: amount is the
+        # exact outstanding total (110000), leaving exactly the reserve (1000)
+        # as change to absorb the fee, and the single lender is paid 110000,
+        # NOT over-paid the extra 1000 sats.
+        self.assertEqual(action.amount, 110000)
+        self.assertEqual(action.distribution, {lender: 110000})
 
     def test_caps_at_outstanding_and_returns_change(self):
         """The payout is capped at outstanding and excess is returned as change."""
