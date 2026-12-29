@@ -869,6 +869,116 @@ class TestRunPayout(unittest.TestCase):
             common.fee_reserve(1, sat_per_byte=2, num_inputs=1),
         )
 
+    def test_prescale_caps_budget_and_clamps_shares(self):
+        """The amount == 0 pre-scaling branch can never over-pay a lender."""
+        from unittest import mock
+
+        from action.actiontype import ActionType
+        from action.sendtransactionaction import TransactionType
+
+        loan = 'bc1qloan'
+        repay = 'bc1qrepay'
+        lender = 'bc1qlender'
+        borrower = 'bc1qborrower'
+
+        loan_txs = [
+            tx('seed', 100, [(borrower, 10000)], [(loan, 10000, None)], confirmations=10),
+            tx('announce', 101, [(loan, 10000)], [(loan, 7151, 'TMB1|01000|Qm1')], confirmations=9),
+            tx('lender', 102, [(lender, 100000)], [(loan, 100000, None)], confirmations=8),
+        ]
+
+        def transactions_fn(address):
+            """Return canned transactions for the requested address."""
+            return {'transactions': loan_txs if address == loan else []}
+
+        def utxos_fn(address, confirmations):
+            """Return canned UTXOs for the requested address."""
+            return {'utxos': [{'value': 110500}]}
+
+        action = mock.MagicMock()
+        action.txid = 'payouttxid'
+        action.run.return_value = True
+
+        with mock.patch.object(common, 'repayment_address_for', return_value=repay), \
+             mock.patch.object(common, 'payout_pending', return_value=False), \
+             mock.patch.object(common, 'fee_reserve', return_value=1000), \
+             mock.patch.object(common, 'load_loan_record', return_value={'bip44_index': 1000}):
+            result = common.run_payout(
+                loan_address=loan,
+                transactions_fn=transactions_fn,
+                utxos_fn=utxos_fn,
+                get_action_fn=lambda action_id, action_type: action,
+                action_types=(ActionType.SENDTRANSACTION, TransactionType.SEND2MANY),
+            )
+
+        self.assertEqual(result['status'], 'paid')
+        # 100000 principal + 10% interest = 110000 owed; available is 110500,
+        # so the excess over outstanding (500) is smaller than the 1000-sat fee
+        # reserve and the payout routes into the amount == 0 pre-scaling branch.
+        # The budget (available - reserve = 109500) is capped at total_outstanding
+        # (110000) and each share is clamped to the lender's outstanding amount,
+        # so the single lender receives exactly 109500 -- never more than owed.
+        outstanding = {lender: 110000}
+        total_outstanding = sum(outstanding.values())
+        self.assertEqual(action.amount, 0)
+        self.assertEqual(action.distribution, {lender: 109500})
+        self.assertLessEqual(sum(action.distribution.values()), total_outstanding)
+        for address, share in action.distribution.items():
+            self.assertLessEqual(share, outstanding[address])
+
+    def test_prescale_clamps_inflated_scale_distribution(self):
+        """The clamp caps an inflated share at the lender's outstanding amount."""
+        from unittest import mock
+
+        from action.actiontype import ActionType
+        from action.sendtransactionaction import TransactionType
+
+        loan = 'bc1qloan'
+        repay = 'bc1qrepay'
+        lender = 'bc1qlender'
+        borrower = 'bc1qborrower'
+
+        loan_txs = [
+            tx('seed', 100, [(borrower, 10000)], [(loan, 10000, None)], confirmations=10),
+            tx('announce', 101, [(loan, 10000)], [(loan, 7151, 'TMB1|01000|Qm1')], confirmations=9),
+            tx('lender', 102, [(lender, 100000)], [(loan, 100000, None)], confirmations=8),
+        ]
+
+        def transactions_fn(address):
+            """Return canned transactions for the requested address."""
+            return {'transactions': loan_txs if address == loan else []}
+
+        def utxos_fn(address, confirmations):
+            """Return canned UTXOs for the requested address."""
+            return {'utxos': [{'value': 110001}]}
+
+        action = mock.MagicMock()
+        action.txid = 'payouttxid'
+        action.run.return_value = True
+
+        with mock.patch.object(common, 'repayment_address_for', return_value=repay), \
+             mock.patch.object(common, 'payout_pending', return_value=False), \
+             mock.patch.object(common, 'fee_reserve', return_value=1000), \
+             mock.patch.object(common, 'scale_distribution', return_value={lender: 999999}), \
+             mock.patch.object(common, 'load_loan_record', return_value={'bip44_index': 1000}):
+            result = common.run_payout(
+                loan_address=loan,
+                transactions_fn=transactions_fn,
+                utxos_fn=utxos_fn,
+                get_action_fn=lambda action_id, action_type: action,
+                action_types=(ActionType.SENDTRANSACTION, TransactionType.SEND2MANY),
+            )
+
+        self.assertEqual(result['status'], 'paid')
+        # 100000 principal + 10% interest = 110000 owed; available is 110001, one
+        # satoshi over outstanding, so the payout routes into the amount == 0
+        # pre-scaling branch. scale_distribution is patched to return an inflated
+        # share of 999999, but the clamp caps it at the lender's 110000 outstanding
+        # so the lender is never over-paid even if scale_distribution regresses.
+        self.assertEqual(action.amount, 0)
+        self.assertEqual(action.distribution, {lender: 110000})
+        self.assertLessEqual(sum(action.distribution.values()), 110000)
+
 
 class TestLoanLock(unittest.TestCase):
     """The cross-process payout lock coordinates triggers and HTTP endpoints."""

@@ -82,7 +82,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the excess does not exceed the reserve (`available - total_outstanding <=
   reserve`), the payout instead routes into the pre-scaling path
   (`distribution = scale_distribution(outstanding, budget)` with `amount = 0`),
-  so the change output can never be drained by the fee.
+  so the change output can never be drained by the fee. The pre-scaling budget
+  is capped at `total_outstanding` and each scaled share is clamped to the
+  lender's outstanding amount, so this `amount == 0` branch can never over-pay
+  a lender more than is still owed (rather than relying on
+  `scale_distribution`'s identity shortcut when the budget covers the total).
 - **Repayment history no longer double-counts payout change.** A payout spends
   *from* the repayment address `R` and returns change back to `R`, which the
   history was previously counting as a fresh repayment.

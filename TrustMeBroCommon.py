@@ -989,10 +989,14 @@ def run_payout(loan_address, transactions_fn, utxos_fn, get_action_fn, action_ty
     via ``scale_distribution``, every lender share is computed with integer
     (floor) division as ``amount * budget // total``: shares always round DOWN,
     never up, and any entry whose scaled share rounds down to zero is DROPPED
-    from the distribution entirely. The sum of the scaled shares therefore
-    never exceeds ``budget``, and because of that floor-rounding the total
-    actually distributed may be slightly less than ``budget`` (the leftover
-    remainder simply stays at R).
+    from the distribution entirely. The pre-scaling budget is capped at
+    ``total_outstanding`` and each scaled share is then clamped to the lender's
+    outstanding amount, so the never-over-pay invariant is explicit rather than
+    inherited from ``scale_distribution`` returning the input unchanged when the
+    budget covers the total. The sum of the scaled shares therefore never
+    exceeds ``budget``, and because of that floor-rounding the total actually
+    distributed may be slightly less than ``budget`` (the leftover remainder
+    simply stays at R).
 
     In the over-funded case (``available > total_outstanding``) the payout sends
     exactly the outstanding total with a non-zero ``amount``, leaving the excess
@@ -1064,7 +1068,13 @@ def run_payout(loan_address, transactions_fn, utxos_fn, get_action_fn, action_ty
             # the transaction fee, so the framework aborts. The distribution is
             # pre-scaled to the budget (available minus the fee reserve) so the
             # framework never promises more than what is actually on hand.
-            distribution = scale_distribution(outstanding, budget)
+            # The pre-scaling budget is capped at total_outstanding and each
+            # scaled share is clamped to the lender's outstanding amount, so
+            # this amount == 0 branch can never pay a lender more than is still
+            # owed: the never-over-pay invariant is enforced here rather than
+            # inherited from scale_distribution's identity shortcut.
+            scaled = scale_distribution(outstanding, min(budget, total_outstanding))
+            distribution = {address: min(share, outstanding[address]) for address, share in scaled.items()}
             amount = 0
             if not distribution:
                 return {'status': 'deferred', 'reason': 'available funds do not cover a payout after the transaction fee reserve'}
