@@ -82,10 +82,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sized for `len(outstanding) + 1` outputs rather than `len(outstanding)`. Only
   when the excess over the outstanding total strictly exceeds that
   change-output-aware reserve
-  (`available - total_outstanding > reserve`) does the payout still send
+  (`available - total_outstanding > overfunded_reserve`) does the payout still send
   exactly `total_outstanding` with the excess left at `R` as change; whenever
-  the excess does not exceed the reserve (`available - total_outstanding <=
-  reserve`), the payout instead routes into the pre-scaling path
+  the excess does not exceed that change-output-aware reserve (`available -
+  total_outstanding <= overfunded_reserve`), the payout instead routes into the
+  pre-scaling path
   (`distribution = scale_distribution(outstanding, budget)` with `amount = 0`),
   so the change output can never be drained by the fee. The pre-scaling branch
   has no change output, so it keeps the plain `fee_reserve(len(outstanding),
