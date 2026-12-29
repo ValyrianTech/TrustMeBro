@@ -31,14 +31,13 @@ the borrower controls `A`'s key at announcement time.
    available funds when they are at or below what is owed; when the balance at
    `R` exceeds what is owed, it sends exactly the total still outstanding and
    the excess stays at `R` as change, but only when that excess actually
-   strictly exceeds the change-output-aware reserve — a reserve that, for this
-   over-funded branch, accounts for the change output itself as an extra
-   transaction output (`fee_reserve(len(outstanding) + 1, ...)`). If the excess
-   is at most that change-output-aware reserve (`excess <= change-output-aware
-   reserve`), the payout instead pre-scales the distribution to the available
-   balance minus the plain (non-change) fee reserve (`fee_reserve(len(outstanding),
-   ...)`, as in the under-funded case) so the change output cannot be drained
-   by the fee. It never pays out more than
+   strictly exceeds the plain fee reserve (`reserve = fee_reserve(len(outstanding),
+   ...)`, the reserve for the payout outputs only, with no change output). If the
+   excess is at most that plain reserve (`excess <= reserve`), the payout instead
+   pre-scales the distribution to the available balance minus that same reserve
+   (as in the under-funded case) — with `amount == 0` the framework would
+   otherwise send the whole balance regardless of the distribution, which could
+   over-pay. It never pays out more than
    what is owed. When `R` holds less than what is
    owed, the distribution to lenders is scaled proportionally to the available
    balance after reserving the transaction fee, so each lender still receives
