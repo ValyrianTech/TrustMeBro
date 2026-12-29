@@ -989,18 +989,31 @@ def run_payout(loan_address, transactions_fn, utxos_fn, get_action_fn, action_ty
     via ``scale_distribution``, every lender share is computed with integer
     (floor) division as ``amount * budget // total``: shares always round DOWN,
     never up, and any entry whose scaled share rounds down to zero is DROPPED
-    from the distribution entirely. The sum of the scaled shares therefore
-    never exceeds ``budget``, and because of that floor-rounding the total
-    actually distributed may be slightly less than ``budget`` (the leftover
-    remainder simply stays at R).
+    from the distribution entirely. The pre-scaling budget is capped at
+    ``total_outstanding`` and each scaled share is then clamped to the lender's
+    outstanding amount, so the never-over-pay invariant is explicit rather than
+    inherited from ``scale_distribution`` returning the input unchanged when the
+    budget covers the total. The sum of the scaled shares therefore never
+    exceeds ``budget``, and because of that floor-rounding the total actually
+    distributed may be slightly less than ``budget`` (the leftover remainder
+    simply stays at R).
 
     In the over-funded case (``available > total_outstanding``) the payout sends
     exactly the outstanding total with a non-zero ``amount``, leaving the excess
     (``available - total_outstanding``) at R as a change output, and it is that
-    change/excess which absorbs the transaction fee. The over-funded branch
-    does NOT pre-scale the distribution or reserve a fee and still relies on the
-    excess at R to cover the fee, so if the excess were ever smaller than the
-    fee the change output could be consumed.
+    change/excess which absorbs the transaction fee. The specific-amount branch is
+    taken whenever the excess over the outstanding total strictly exceeds the
+    plain fee reserve (``available - total_outstanding > reserve``, where
+    ``reserve = fee_reserve(len(outstanding), ...)`` is the reserve for the payout
+    outputs only, with no change output); otherwise — when the excess is at most
+    the plain reserve (``available - total_outstanding <= reserve``) — the payout
+    pre-scales to ``available - fee_reserve`` with ``amount == 0``. This is the
+    only branch that can send exactly ``total_outstanding``: with ``amount == 0``
+    the framework sends all available funds regardless of the distribution's
+    magnitudes (which it treats as relative shares), so an ``amount == 0`` payout
+    with an excess above the plain reserve would over-pay. (The pre-scaling
+    branch has no change output, so it keeps the plain
+    ``fee_reserve(len(outstanding), ...)`` reserve for its budget.)
 
     :param loan_address: the loan address A
     :param transactions_fn: callable(address) -> {'transactions': [...]}
@@ -1054,20 +1067,40 @@ def run_payout(loan_address, transactions_fn, utxos_fn, get_action_fn, action_ty
         reserve = fee_reserve(len(outstanding), num_inputs=len(spendable))
         budget = available - reserve
 
-        if available <= total_outstanding:
-            # Under-funded or exactly funded: amount == 0 means "send all
-            # available funds". A specific amount equal to the whole balance
-            # would leave no change output to absorb the transaction fee, so the
-            # framework aborts. The distribution is pre-scaled to the budget
-            # (available minus the fee reserve) so the framework never promises
-            # more than what is actually on hand.
-            distribution = scale_distribution(outstanding, budget)
+        # The only way to send exactly total_outstanding is a non-zero amount:
+        # with amount == 0 the framework sends ALL available funds regardless of
+        # the distribution's magnitudes (it treats them as relative shares), so
+        # the pre-scaling branch cannot cap the send at total_outstanding. The
+        # specific-amount branch is therefore taken whenever the excess over what
+        # is owed strictly exceeds the plain reserve (fee_reserve for the payout
+        # outputs only, with no change output). Otherwise the excess is at most
+        # the plain reserve, and the amount == 0 branch is safe because the
+        # framework sends at most available - fee <= available - reserve <=
+        # total_outstanding.
+        if available - total_outstanding <= reserve:
+            # Under-funded, exactly funded, or over-funded with an excess no
+            # larger than the plain reserve (available - total_outstanding <=
+            # reserve): amount == 0 means "send all available funds". A specific
+            # amount equal to the whole balance would leave no change output to
+            # absorb the transaction fee, so the framework aborts. The
+            # distribution is pre-scaled to the budget (available minus the plain
+            # reserve, which has no change output) so the framework never promises
+            # more than what is actually on hand. The pre-scaling budget is capped
+            # at total_outstanding and each scaled share is clamped to the
+            # lender's outstanding amount, so this amount == 0 branch can never
+            # pay a lender more than is still owed: the never-over-pay invariant
+            # is enforced here rather than inherited from scale_distribution's
+            # identity shortcut.
+            scaled = scale_distribution(outstanding, min(budget, total_outstanding))
+            distribution = {address: min(share, outstanding[address]) for address, share in scaled.items()}
             amount = 0
             if not distribution:
                 return {'status': 'deferred', 'reason': 'available funds do not cover a payout after the transaction fee reserve'}
         else:
-            # Over-funded: send exactly what is still owed and leave the excess
-            # at R as change, which absorbs the transaction fee.
+            # Over-funded with an excess strictly greater than the plain reserve
+            # (available - total_outstanding > reserve): send exactly what is
+            # still owed with a non-zero amount and leave the excess at R as
+            # change, which absorbs the transaction fee.
             distribution = dict(outstanding)
             amount = total_outstanding
 

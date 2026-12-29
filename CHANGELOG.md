@@ -64,11 +64,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   funds, which is what an under-funded or exactly-funded repayment needs: the
   framework then subtracts the fee from the receiving outputs, so there is no
   change output required to absorb it. It passes the specific `total_outstanding`
-  only when the repayment address `R` holds more than what is still owed,
-  leaving the excess as change back to `R`. The earlier
+  only when the repayment address `R` holds more than what is still owed and
+  that excess exceeds the plain fee reserve (see below), leaving
+  the excess as change back to `R`. The earlier
   `amount = min(available, total_outstanding)` change was reverted because a
   specific amount equal to the full available balance produces a zero/negative
   change output that cannot absorb the fee and aborts the payout.
+- **A small over-funded excess no longer gets consumed by the fee.**
+  `TrustMeBroCommon.run_payout` previously treated any over-funded loan the
+  same way: it sent the exact `total_outstanding` and covered the fee from the
+  excess left at `R`. When that excess was smaller than the estimated fee
+  reserve, the change output back to `R` could be drained by the transaction
+  fee (and the framework could abort the payout). The branch condition now
+  distinguishes the two over-funded cases using the plain fee reserve
+  (`reserve = fee_reserve(len(outstanding), ...)`, the reserve for the payout
+  outputs only, with no change output). Only when the excess over the
+  outstanding total strictly exceeds that plain reserve
+  (`available - total_outstanding > reserve`) does the payout send exactly
+  `total_outstanding` with the excess left at `R` as change; whenever the excess
+  does not exceed the plain reserve (`available - total_outstanding <= reserve`),
+  the payout instead routes into the pre-scaling path
+  (`distribution = scale_distribution(outstanding, budget)` with `amount = 0`).
+  With `amount == 0` the framework sends the whole available balance regardless
+  of the distribution's magnitudes, so any excess above the plain reserve would
+  otherwise over-pay; this threshold is therefore the plain reserve rather than
+  a change-output-aware reserve. The pre-scaling branch has no change output, so
+  it keeps the plain `fee_reserve(len(outstanding), ...)` reserve for its budget.
+  The pre-scaling budget is capped at `total_outstanding` and each scaled share
+  is clamped to the lender's outstanding amount, so this `amount == 0` branch
+  can never over-pay a lender more than is still owed (rather than relying on
+  `scale_distribution`'s identity shortcut when the budget covers the total).
 - **Repayment history no longer double-counts payout change.** A payout spends
   *from* the repayment address `R` and returns change back to `R`, which the
   history was previously counting as a fresh repayment.
