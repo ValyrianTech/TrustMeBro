@@ -64,8 +64,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   funds, which is what an under-funded or exactly-funded repayment needs: the
   framework then subtracts the fee from the receiving outputs, so there is no
   change output required to absorb it. It passes the specific `total_outstanding`
-  only when the repayment address `R` holds more than what is still owed,
-  leaving the excess as change back to `R`. The earlier
+  only when the repayment address `R` holds more than what is still owed and
+  that excess exceeds the change-output-aware fee reserve (see below), leaving
+  the excess as change back to `R`. The earlier
   `amount = min(available, total_outstanding)` change was reverted because a
   specific amount equal to the full available balance produces a zero/negative
   change output that cannot absorb the fee and aborts the payout.
@@ -75,14 +76,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   excess left at `R`. When that excess was smaller than the estimated fee
   reserve, the change output back to `R` could be drained by the transaction
   fee (and the framework could abort the payout). The branch condition now
-  distinguishes the two over-funded cases: only when the excess over the
-  outstanding total exceeds the fee reserve
+  distinguishes the two over-funded cases, and the reserve that gates the
+  over-funded branch accounts for the change output itself: because the excess
+  left at `R` is an extra output in the payout transaction, that reserve is
+  sized for `len(outstanding) + 1` outputs rather than `len(outstanding)`. Only
+  when the excess over the outstanding total strictly exceeds that
+  change-output-aware reserve
   (`available - total_outstanding > reserve`) does the payout still send
   exactly `total_outstanding` with the excess left at `R` as change; whenever
   the excess does not exceed the reserve (`available - total_outstanding <=
   reserve`), the payout instead routes into the pre-scaling path
   (`distribution = scale_distribution(outstanding, budget)` with `amount = 0`),
-  so the change output can never be drained by the fee. The pre-scaling budget
+  so the change output can never be drained by the fee. The pre-scaling branch
+  has no change output, so it keeps the plain `fee_reserve(len(outstanding),
+  ...)` reserve for its budget. The pre-scaling budget
   is capped at `total_outstanding` and each scaled share is clamped to the
   lender's outstanding amount, so this `amount == 0` branch can never over-pay
   a lender more than is still owed (rather than relying on
