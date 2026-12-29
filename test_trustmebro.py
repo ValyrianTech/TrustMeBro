@@ -447,7 +447,6 @@ class TestRunPayout(unittest.TestCase):
         self.assertEqual(action.distribution, {lender: 109001})
         self.assertEqual(action.amount, 0)
         self.assertLessEqual(sum(action.distribution.values()), 110001 - 1000)
-        self.assertGreaterEqual(110001 - sum(action.distribution.values()), 1000)
 
     def test_excess_equal_to_reserve_sends_exact_outstanding(self):
         """When the excess equals the fee reserve, the lender is paid exactly what is owed."""
