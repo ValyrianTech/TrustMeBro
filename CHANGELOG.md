@@ -69,6 +69,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `amount = min(available, total_outstanding)` change was reverted because a
   specific amount equal to the full available balance produces a zero/negative
   change output that cannot absorb the fee and aborts the payout.
+- **A small over-funded excess no longer gets consumed by the fee.**
+  `TrustMeBroCommon.run_payout` previously treated any over-funded loan the
+  same way: it sent the exact `total_outstanding` and covered the fee from the
+  excess left at `R`. When that excess was smaller than the estimated fee
+  reserve, the change output back to `R` could be drained by the transaction
+  fee (and the framework could abort the payout). The branch condition now
+  distinguishes the two over-funded cases: only when the excess over the
+  outstanding total exceeds the fee reserve
+  (`available - total_outstanding > reserve`) does the payout still send
+  exactly `total_outstanding` with the excess left at `R` as change; whenever
+  the excess does not exceed the reserve (`available - total_outstanding <=
+  reserve`), the payout instead routes into the pre-scaling path
+  (`distribution = scale_distribution(outstanding, budget)` with `amount = 0`),
+  so the change output can never be drained by the fee.
 - **Repayment history no longer double-counts payout change.** A payout spends
   *from* the repayment address `R` and returns change back to `R`, which the
   history was previously counting as a fresh repayment.

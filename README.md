@@ -28,9 +28,14 @@ the borrower controls `A`'s key at announcement time.
    is still owed (their contribution plus interest, minus anything already paid).
    A lender who has already been repaid in full is not paid again, and any excess
    beyond what is still owed stays at `R`. A partial repayment sends all
-   available funds when they are at or below what is owed, otherwise it sends
-   exactly the total still outstanding and the excess stays at `R` as change;
-   it never pays out more than what is owed. When `R` holds less than what is
+   available funds when they are at or below what is owed; when the balance at
+   `R` exceeds what is owed, it sends exactly the total still outstanding and
+   the excess stays at `R` as change, but only when that excess actually
+   exceeds the estimated transaction fee reserve — if the excess is smaller
+   than the reserve, the payout instead pre-scales the distribution to the
+   available balance minus the fee reserve (as in the under-funded case) so
+   the change output cannot be drained by the fee. It never pays out more than
+   what is owed. When `R` holds less than what is
    owed, the distribution to lenders is scaled proportionally to the available
    balance after reserving the transaction fee, so each lender still receives
    their fair share of what actually arrived. Automatic and manual payouts are
