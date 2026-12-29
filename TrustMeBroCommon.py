@@ -998,10 +998,11 @@ def run_payout(loan_address, transactions_fn, utxos_fn, get_action_fn, action_ty
     exactly the outstanding total with a non-zero ``amount``, leaving the excess
     (``available - total_outstanding``) at R as a change output, and it is that
     change/excess which absorbs the transaction fee. When the excess over the
-    outstanding total exceeds the fee reserve (``available - total_outstanding >
-    reserve``) the payout sends exactly the outstanding total and the excess is
-    change; otherwise it pre-scales to ``available - fee_reserve`` with
-    ``amount == 0`` so the change output can never be drained by the fee.
+    outstanding total is at least the fee reserve (``available - total_outstanding
+    >= reserve``) the payout sends exactly the outstanding total and the excess is
+    change; otherwise (the excess is strictly less than the reserve) it pre-scales
+    to ``available - fee_reserve`` with ``amount == 0`` so the change output can
+    never be drained by the fee.
 
     :param loan_address: the loan address A
     :param transactions_fn: callable(address) -> {'transactions': [...]}
@@ -1055,22 +1056,23 @@ def run_payout(loan_address, transactions_fn, utxos_fn, get_action_fn, action_ty
         reserve = fee_reserve(len(outstanding), num_inputs=len(spendable))
         budget = available - reserve
 
-        if available - total_outstanding <= reserve:
+        if available - total_outstanding < reserve:
             # Under-funded, exactly funded, or over-funded but with less excess
-            # than the fee reserve: amount == 0 means "send all available
-            # funds". A specific amount equal to the whole balance would leave
-            # no change output to absorb the transaction fee, so the framework
-            # aborts. The distribution is pre-scaled to the budget (available
-            # minus the fee reserve) so the framework never promises more than
-            # what is actually on hand.
+            # than the fee reserve (available - total_outstanding < reserve):
+            # amount == 0 means "send all available funds". A specific amount
+            # equal to the whole balance would leave no change output to absorb
+            # the transaction fee, so the framework aborts. The distribution is
+            # pre-scaled to the budget (available minus the fee reserve) so the
+            # framework never promises more than what is actually on hand.
             distribution = scale_distribution(outstanding, budget)
             amount = 0
             if not distribution:
                 return {'status': 'deferred', 'reason': 'available funds do not cover a payout after the transaction fee reserve'}
         else:
-            # Over-funded with enough excess to cover the fee: send exactly
-            # what is still owed and leave the excess at R as change, which
-            # absorbs the transaction fee.
+            # Over-funded with excess at least the fee reserve (available -
+            # total_outstanding >= reserve): send exactly what is still owed
+            # and leave the excess at R as change, which absorbs the
+            # transaction fee.
             distribution = dict(outstanding)
             amount = total_outstanding
 
